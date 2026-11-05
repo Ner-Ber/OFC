@@ -1,0 +1,36 @@
+---
+description: After moderate/large behavior changes, run the smallest relevant check and repair within budget
+alwaysApply: true
+---
+
+# Verify after moderate changes
+
+Before finishing moderate or large behavior changes under `ofc/` or `scripts/`, run the **smallest** check that exercises the change.
+
+Skip this for questions, review-only work, and docs-only edits.
+
+## Area → check map
+
+| Area | Smallest check |
+|------|----------------|
+| `ofc/grid.py`, `ofc/grid_updaters.py`, `ofc/grid_test.py` | `python -m unittest ofc.grid_test` (prefer conda env `ofc`) |
+| `ofc/output_statistics.py` | `python -m unittest ofc.grid_test` if behavior is covered there; otherwise a short import + function smoke in that env |
+| `scripts/*.ipynb` | `jupyter nbconvert --execute --to notebook --stdout <notebook>` (no `--inplace`); use env `ofc` (has Jupyter/nbconvert) |
+| `scripts/run_grid_and_save.py` | Short CLI run with tiny grid / few steps (prefer `ofc` env) |
+| `scripts/pin_ofc_jupyter_kernel.py` | `python -m py_compile scripts/pin_ofc_jupyter_kernel.py` |
+
+Prefer discovering a Python that imports the needed tools (`unittest`/`pytest`, `nbconvert`); the stop hook caches interpreters under `.cursor/hooks/state/interpreters.json`.
+
+## On failure
+
+Fix the failure and rerun. Do **not** ask whether to continue repairing.
+
+## Repair budget (must match `.cursor/hooks/policy.py`)
+
+- **3** repair rounds
+- **10 minutes** from the first failure
+- **~3 minutes** per automatic command; if something needs longer, run a smaller slice
+
+When the budget is spent: stop editing; report the command, the error, and what was tried.
+
+Stop-hook followups are prefixed `[verify-hook]`. A new user message resets the budget.

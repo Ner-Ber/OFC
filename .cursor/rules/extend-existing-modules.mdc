@@ -1,0 +1,36 @@
+---
+description: Prefer extending existing ofc package modules; require approval before new package files
+alwaysApply: true
+---
+
+# Extend existing modules
+
+Put new behavior in the module that already owns that job. Do **not** add package files or subpackages by default.
+
+## Owned modules
+
+| Path | Job |
+|------|-----|
+| `ofc/grid.py` | OFC lattice simulation core (`BaseGrid`, friction grids, run loop, cache, plotting) |
+| `ofc/grid_updaters.py` | Site/toppling update rules (Coulomb friction, neighbor redistribution) |
+| `ofc/output_statistics.py` | Avalanche size and timing from failure-count series |
+| `ofc/__init__.py` | Package surface / exports |
+
+## Tests
+
+Put tests in the existing matching test module (`ofc/grid_test.py`). A new `*_test.py` / `tests/test_*.py` is OK only when none of the existing test files fit.
+
+## New package files require approval
+
+If nothing fits:
+
+1. **Stop** before creating the file or directory.
+2. Name the **exact** path you want (e.g. `ofc/foo.py` or `ofc/subdir/__init__.py`).
+3. Explain why no existing module owns the job.
+4. **Wait for explicit user approval** of that path before creating the file, directory, or `__init__.py`.
+
+The Write tool is blocked for new package `ofc/**/*.py` until the transcript shows user approval of that exact path. Shell creates that would add a new package module or package directory ask in the approval card instead of running silently.
+
+## Exempt (no approval gate)
+
+One-off / non-package trees: `scripts/` (notebooks and runners), `results/`, `resources/`, `.cursor/`, build/egg-info artifacts.
