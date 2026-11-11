@@ -5,6 +5,7 @@ from ofc.grid import (
     NNCoulombFrictionGrid,
     NNCoulombFrictionCountTime,
     ThermalOFCGrid,
+    HelmstetterHeapOFC,
     helmstetter_alpha,
     helmstetter_magnitude,
 )
@@ -16,6 +17,7 @@ __all__ = [
     'NNCoulombFrictionGrid',
     'NNCoulombFrictionCountTime',
     'ThermalOFCGrid',
+    'HelmstetterHeapOFC',
     'helmstetter_alpha',
     'helmstetter_magnitude',
     'grid_updaters',

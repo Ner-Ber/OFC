@@ -27,6 +27,31 @@ class TestHelmstetterHelpers(unittest.TestCase):
     self.assertTrue(np.isnan(grid.helmstetter_magnitude(0)))
 
 
+@unittest.skipUnless(grid._njit is not None, 'numba not available')
+class TestHelmstetterHeapOFC(unittest.TestCase):
+
+  def test_advance_produces_finite_events(self):
+    model = grid.HelmstetterHeapOFC(L=16, k=2.0, seed=0)
+    sizes = []
+    t = 0.0
+    while t < 0.05:
+      dt, size, x, y = model.advance()
+      t += dt
+      sizes.append(size)
+      self.assertGreaterEqual(size, 1)
+      self.assertTrue(0 <= x < 16 and 0 <= y < 16)
+    self.assertGreater(len(sizes), 10)
+    self.assertTrue(np.isfinite(model.stress_field()).all())
+
+  def test_set_stress_roundtrip(self):
+    model = grid.HelmstetterHeapOFC(L=8, k=2.0, seed=1)
+    for _ in range(20):
+      model.advance()
+    field = model.stress_field().copy()
+    model.set_stress(field)
+    np.testing.assert_allclose(model.stress_field(), field, atol=1e-12)
+
+
 class TestGridFunctionalitySimpleGrid(unittest.TestCase):
 
   def setUp(self):

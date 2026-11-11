@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Warm up a Helmstetter OFC lattice, record a catalog, and cache it.
 
-Uses ``NNCoulombFrictionCountTime`` — the same event-driven athermal backbone
-as ``ThermalOFCGrid`` — so ``--device cuda`` shares the CuPy lattice path.
+Default backend is the Numba CPU failure heap (``--backend heap``), which
+matches the athermal physics of ``NNCoulombFrictionCountTime`` but finds the
+next event in O(log N). Pass ``--backend grid`` to use the shared array
+backbone (optionally ``--device cuda`` via CuPy), e.g. for Thermal-style
+cross-checks.
 
-The cache key is the full parameter set, including the random seed. Device is
-not part of the cache identity; CPU and CUDA catalogs for the same physics
-params are not bit-identical (same contract as the thermal runner). A later
-run with the same parameters loads the file instead of simulating again.
-Use another seed only when you want an independent catalog.
+The cache key is the full parameter set, including the random seed. Backend
+and device are not part of the cache identity; catalogs for the same physics
+params are not bit-identical across backends. A later run with the same
+parameters loads the file instead of simulating again. Use another seed only
+when you want an independent catalog.
 
 By default the warmup runs until the mean avalanche size is stationary.
 One time unit reloads a site from stress 0 to Fc (Helmstetter et al. 2004).
@@ -19,9 +22,9 @@ to stop after a fixed model time instead. The recorded window lasts
 A longer ``--record-time`` continues that catalog instead of warming up again.
 
 Examples:
-  python scripts/run_helmstetter_catalog.py --device cuda
+  python scripts/run_helmstetter_catalog.py
   python scripts/run_helmstetter_catalog.py --L 64 --warmup-time 0.05 --record-time 0.01
-  python scripts/run_helmstetter_catalog.py --seed 1 --device cpu
+  python scripts/run_helmstetter_catalog.py --backend grid --device cuda
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
-from ofc.grid import NNCoulombFrictionCountTime
+from ofc.grid import HelmstetterHeapOFC, NNCoulombFrictionCountTime
 
 DEFAULT_CACHE_DIR = ROOT / 'results' / 'helmstetter_catalogs'
 
@@ -48,6 +51,7 @@ DEFAULT_L = 1024
 DEFAULT_K = 2.0
 DEFAULT_SEED = 0
 DEFAULT_RECORD_TIME = 0.1
+DEFAULT_BACKEND = 'heap'
 DEFAULT_DEVICE = 'cpu'
 
 
@@ -239,7 +243,9 @@ def load_latest_catalog(cache_dir=None, record_time=None):
   return None
 
 
-def argv_from_params(params, device=DEFAULT_DEVICE):
+def argv_from_params(
+    params, backend=DEFAULT_BACKEND, device=DEFAULT_DEVICE
+):
   """CLI args for ``run_helmstetter_catalog.py`` matching ``params``."""
   args = [
       '--L', str(params['L']),
@@ -248,6 +254,7 @@ def argv_from_params(params, device=DEFAULT_DEVICE):
       '--f-s', str(params['f_s']),
       '--increment', str(params['increment']),
       '--record-time', str(params['record_time']),
+      '--backend', str(backend),
       '--device', str(device),
   ]
   if params.get('warmup') == 'fixed':
@@ -257,9 +264,30 @@ def argv_from_params(params, device=DEFAULT_DEVICE):
   return args
 
 
-def _make_model(params, device=DEFAULT_DEVICE):
-  """Build an open-boundary Helmstetter lattice on the shared OFC backbone."""
+def _normalize_backend(backend, device):
+  backend = str(backend).lower()
+  device = str(device).lower()
+  if backend not in ('heap', 'grid'):
+    raise ValueError(f'Unsupported backend {backend!r}; use "heap" or "grid"')
+  if backend == 'heap' and device != 'cpu':
+    raise ValueError('backend="heap" requires device="cpu"')
+  if device not in ('cpu', 'cuda'):
+    raise ValueError(f'Unsupported device {device!r}; use "cpu" or "cuda"')
+  return backend, device
+
+
+def _make_model(params, backend=DEFAULT_BACKEND, device=DEFAULT_DEVICE):
+  """Build an open-boundary Helmstetter lattice (heap or grid backend)."""
+  backend, device = _normalize_backend(backend, device)
   side = int(params['L'])
+  if backend == 'heap':
+    return HelmstetterHeapOFC(
+        L=side,
+        k=float(params['k']),
+        f_s=float(params['f_s']),
+        increment=float(params['increment']),
+        seed=int(params['seed']),
+    )
   model = NNCoulombFrictionCountTime(
       f_s=float(params['f_s']),
       increment=float(params['increment']),
@@ -282,8 +310,15 @@ def _make_model(params, device=DEFAULT_DEVICE):
   return model
 
 
+def _is_heap(model):
+  return isinstance(model, HelmstetterHeapOFC)
+
+
 def _set_stress(model, stress, load=0.0):
   """Restore a cached stress field (full stress; load folded in)."""
+  if _is_heap(model):
+    model.set_stress(stress, load=load)
+    return
   field = np.asarray(stress, dtype=float) + float(load)
   model.grid = model.to_device(field)
   if not model.periodic:
@@ -292,11 +327,26 @@ def _set_stress(model, stress, load=0.0):
 
 
 def _stress_numpy(model):
+  if _is_heap(model):
+    return model.stress_field().astype(np.float64, copy=True)
   return model.to_numpy(model.grid).astype(np.float64, copy=True)
+
+
+def _lattice_shape(model):
+  if _is_heap(model):
+    return (model.L, model.L)
+  return tuple(int(s) for s in model.grid.shape)
 
 
 def _advance(model, keep_snapshot):
   """One event-driven avalanche. Optionally keep pre-event stress + failures."""
+  if _is_heap(model):
+    before = model.stress_field().copy() if keep_snapshot else None
+    dt, size, ix, iy = model.advance()
+    image = None
+    if keep_snapshot and before is not None:
+      image = (before, model.failed_ij())
+    return dt, size, ix, iy, image
   before = model.grid.copy() if keep_snapshot else None
   prev_flag = model.store_failed_ij
   if keep_snapshot:
@@ -316,8 +366,12 @@ def _advance(model, keep_snapshot):
 
 def _snapshot_from_copy(model, before, failed_ij, size, x, y, when):
   """Build the largest-event stress maps from a pre-event lattice copy."""
-  before_np = model.to_numpy(before).astype(np.float32, copy=False)
-  after_np = model.to_numpy(model.grid).astype(np.float32, copy=True)
+  if _is_heap(model):
+    before_np = np.asarray(before, dtype=np.float32)
+    after_np = model.stress_field().astype(np.float32, copy=True)
+  else:
+    before_np = model.to_numpy(before).astype(np.float32, copy=False)
+    after_np = model.to_numpy(model.grid).astype(np.float32, copy=True)
   if failed_ij is None or len(failed_ij) == 0:
     failed = np.zeros((0, 2), dtype=np.int32)
   else:
@@ -489,7 +543,7 @@ def _pack_snapshot(snapshot, shape):
 
 
 def _write_cache(path, params, meta, record, snapshot, model):
-  shape = tuple(int(s) for s in model.grid.shape)
+  shape = _lattice_shape(model)
   packed = _pack_snapshot(snapshot, shape)
   partial = path.with_suffix('.partial.npz')
   identity = _catalog_identity(params)
@@ -519,13 +573,20 @@ def _write_cache(path, params, meta, record, snapshot, model):
   print(f'cached: {path}', flush=True)
 
 
-def run_and_cache(params, cache_dir=None, force=False, device=DEFAULT_DEVICE):
+def run_and_cache(
+    params,
+    cache_dir=None,
+    force=False,
+    backend=DEFAULT_BACKEND,
+    device=DEFAULT_DEVICE,
+):
   """Run warmup and the analysis window, then write the cache file.
 
   Returns the cache path. If that warmup is already cached for at least
   ``record_time`` and ``force`` is false, the existing file is kept.
   A shorter cached catalog is extended instead of repeating the warmup.
   """
+  backend, device = _normalize_backend(backend, device)
   path = cache_path(params, cache_dir)
   if path.is_file() and not force and cache_is_ready(params, cache_dir):
     print(f'cache hit: {path}', flush=True)
@@ -541,11 +602,11 @@ def run_and_cache(params, cache_dir=None, force=False, device=DEFAULT_DEVICE):
   print(
       f"running L={params['L']} k={params['k']} seed={params['seed']} "
       f"warmup={params['warmup']} record_time={params['record_time']} "
-      f"device={device}",
+      f"backend={backend} device={device}",
       flush=True,
   )
   if previous is None:
-    model = _make_model(params, device=device)
+    model = _make_model(params, backend=backend, device=device)
     warmup = _warmup(model, params)
     record = _run_phase(
         model, params['record_time'], phase='record', keep_snapshot=True
@@ -562,6 +623,7 @@ def run_and_cache(params, cache_dir=None, force=False, device=DEFAULT_DEVICE):
         'record_max_s': record['max_s'],
         'record_wall_seconds': record['wall_seconds'],
         'record_time_reached': float(record['time_reached']),
+        'backend': backend,
         'device': device,
     }
   else:
@@ -572,7 +634,7 @@ def run_and_cache(params, cache_dir=None, force=False, device=DEFAULT_DEVICE):
         f'to {params["record_time"]:.6g}',
         flush=True,
     )
-    model = _make_model(params, device=device)
+    model = _make_model(params, backend=backend, device=device)
     _set_stress(model, loaded['stress_stored'], loaded['stress_load'])
     extra = _run_phase(
         model,
@@ -619,6 +681,7 @@ def run_and_cache(params, cache_dir=None, force=False, device=DEFAULT_DEVICE):
         float(meta_prev['record_wall_seconds']) + extra['wall_seconds']
     )
     meta['record_time_reached'] = reached + float(extra['time_reached'])
+    meta['backend'] = backend
     meta['device'] = device
   _write_cache(path, params, meta, record, snapshot, model)
   return path
@@ -648,10 +711,22 @@ def build_parser():
   )
   parser.add_argument('--record-time', type=float, default=DEFAULT_RECORD_TIME)
   parser.add_argument(
+      '--backend',
+      choices=('heap', 'grid'),
+      default=DEFAULT_BACKEND,
+      help=(
+          'heap: Numba CPU failure heap (default, fast for catalogs). '
+          'grid: NNCoulombFrictionCountTime array path.'
+      ),
+  )
+  parser.add_argument(
       '--device',
       choices=('cpu', 'cuda'),
       default=DEFAULT_DEVICE,
-      help='Lattice device. cuda requires cupy (not bit-identical to cpu).',
+      help=(
+          'Lattice device for backend=grid. '
+          'cuda requires cupy; heap backend requires cpu.'
+      ),
   )
   parser.add_argument(
       '--cache-dir',
@@ -683,6 +758,7 @@ def main(argv=None):
       params,
       cache_dir=args.cache_dir,
       force=args.force,
+      backend=args.backend,
       device=args.device,
   )
   return 0

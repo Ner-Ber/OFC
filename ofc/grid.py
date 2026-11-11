@@ -20,6 +20,11 @@ try:
 except ImportError:  # pragma: no cover - optional accelerator
   _cupy_module = None
 
+try:
+  from numba import njit as _njit
+except ImportError:  # pragma: no cover - optional accelerator
+  _njit = None
+
 
 def helmstetter_alpha(k, n_neighbors=4):
   """Helmstetter dissipation: alpha = 1 / (n_neighbors + k)."""
@@ -860,6 +865,337 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'initiator_type': initiator_type,
         'failed_ij': failed_ij,
     }
+
+
+
+def _require_numba():
+  if _njit is None:
+    raise ImportError(
+        'HelmstetterHeapOFC requires numba; install numba into the ofc env'
+    )
+
+
+def _maybe_njit(func):
+  """JIT when numba is installed; otherwise keep a slow pure-Python fallback."""
+  if _njit is None:
+    return func
+  return _njit(cache=True)(func)
+
+
+@_maybe_njit
+def _helm_heap_push(prio, site, gen, size, priority, site_id, stamp):
+  i = size
+  while i > 0:
+    parent = (i - 1) // 2
+    if prio[parent] <= priority:
+      break
+    prio[i] = prio[parent]
+    site[i] = site[parent]
+    gen[i] = gen[parent]
+    i = parent
+  prio[i] = priority
+  site[i] = site_id
+  gen[i] = stamp
+  return size + 1
+
+
+@_maybe_njit
+def _helm_heap_pop(prio, site, gen, size):
+  priority = prio[0]
+  site_id = site[0]
+  stamp = gen[0]
+  size -= 1
+  if size <= 0:
+    return priority, site_id, stamp, 0
+  last_p = prio[size]
+  last_s = site[size]
+  last_g = gen[size]
+  i = 0
+  while True:
+    left = 2 * i + 1
+    if left >= size:
+      break
+    right = left + 1
+    child = left
+    if right < size and prio[right] < prio[left]:
+      child = right
+    if prio[child] >= last_p:
+      break
+    prio[i] = prio[child]
+    site[i] = site[child]
+    gen[i] = gen[child]
+    i = child
+  prio[i] = last_p
+  site[i] = last_s
+  gen[i] = last_g
+  return priority, site_id, stamp, size
+
+
+@_maybe_njit
+def _helm_heap_pop_fresh(prio, site, gen, size, generation):
+  while size > 0:
+    priority, site_id, stamp, size = _helm_heap_pop(prio, site, gen, size)
+    if stamp == generation[site_id]:
+      return priority, site_id, size
+  raise RuntimeError('no site left to fail')
+
+
+@_maybe_njit
+def _helm_push_site(prio, site, gen, size, generation, stored, f_s, site_id):
+  generation[site_id] += 1
+  stamp = generation[site_id]
+  return _helm_heap_push(
+      prio, site, gen, size, f_s - stored[site_id], site_id, stamp
+  )
+
+
+@_maybe_njit
+def _helm_maybe_rebuild(
+    prio, site, gen, size, generation, stored, f_s, n_sites
+):
+  if size <= 8 * n_sites:
+    return size
+  size = 0
+  for i in range(n_sites):
+    size = _helm_heap_push(
+        prio, site, gen, size, f_s - stored[i], i, generation[i]
+    )
+  return size
+
+
+@_maybe_njit
+def _helm_build_topology(side, k):
+  n_sites = side * side
+  neighbors = np.full((n_sites, 4), -1, dtype=np.int32)
+  degree = np.zeros(n_sites, dtype=np.int32)
+  for x in range(side):
+    for y in range(side):
+      site_id = x * side + y
+      count = 0
+      if y + 1 < side:
+        neighbors[site_id, count] = site_id + 1
+        count += 1
+      if y - 1 >= 0:
+        neighbors[site_id, count] = site_id - 1
+        count += 1
+      if x + 1 < side:
+        neighbors[site_id, count] = site_id + side
+        count += 1
+      if x - 1 >= 0:
+        neighbors[site_id, count] = site_id - side
+        count += 1
+      degree[site_id] = count
+  alpha = np.zeros(n_sites, dtype=np.float64)
+  for i in range(n_sites):
+    if degree[i] > 0:
+      alpha[i] = 1.0 / (degree[i] + k)
+  return neighbors, alpha
+
+
+@_maybe_njit
+def _helm_advance(
+    stored,
+    load,
+    prio,
+    site,
+    gen,
+    heap_size,
+    generation,
+    neighbors,
+    alpha,
+    failed_once,
+    wave,
+    next_wave,
+    f_s,
+    increment,
+    side,
+):
+  """Advance one event. Returns dt, size, x, y, load, heap_size."""
+  n_sites = stored.size
+  priority, origin, heap_size = _helm_heap_pop_fresh(
+      prio, site, gen, heap_size, generation
+  )
+  min_gap = priority - load
+  if min_gap < -1e-8:
+    raise RuntimeError('negative gap')
+  if min_gap < 0.0:
+    min_gap = 0.0
+  dt = min_gap / increment
+  load = load + min_gap
+
+  wave_n = 1
+  wave[0] = origin
+  while heap_size > 0:
+    next_priority = prio[0]
+    next_site = site[0]
+    next_stamp = gen[0]
+    if next_stamp != generation[next_site]:
+      _, _, _, heap_size = _helm_heap_pop(prio, site, gen, heap_size)
+      continue
+    if next_priority > priority:
+      break
+    _, next_site, _, heap_size = _helm_heap_pop(prio, site, gen, heap_size)
+    wave[wave_n] = next_site
+    wave_n += 1
+
+  for i in range(n_sites):
+    failed_once[i] = 0
+
+  # Parallel topple: read all stresses, reset the wave, then redistribute.
+  stresses = np.empty(n_sites, dtype=np.float64)
+  while wave_n > 0:
+    for wi in range(wave_n):
+      s_id = wave[wi]
+      stresses[wi] = stored[s_id] + load
+    for wi in range(wave_n):
+      s_id = wave[wi]
+      stored[s_id] = -load
+      heap_size = _helm_push_site(
+          prio, site, gen, heap_size, generation, stored, f_s, s_id
+      )
+      failed_once[s_id] = 1
+    next_n = 0
+    for wi in range(wave_n):
+      s_id = wave[wi]
+      stress = stresses[wi]
+      share = alpha[s_id]
+      if share == 0.0 or stress == 0.0:
+        continue
+      pulse = share * stress
+      for k in range(4):
+        other = neighbors[s_id, k]
+        if other < 0:
+          break
+        stored[other] = stored[other] + pulse
+        heap_size = _helm_push_site(
+            prio, site, gen, heap_size, generation, stored, f_s, other
+        )
+        if stored[other] + load >= f_s:
+          seen = False
+          for j in range(next_n):
+            if next_wave[j] == other:
+              seen = True
+              break
+          if not seen:
+            next_wave[next_n] = other
+            next_n += 1
+    for i in range(next_n):
+      wave[i] = next_wave[i]
+    wave_n = next_n
+
+  heap_size = _helm_maybe_rebuild(
+      prio, site, gen, heap_size, generation, stored, f_s, n_sites
+  )
+  size = 0
+  for i in range(n_sites):
+    size += failed_once[i]
+  x = origin // side
+  y = origin % side
+  return dt, size, x, y, load, heap_size
+
+
+class HelmstetterHeapOFC:
+  """Open-boundary Helmstetter OFC with a Numba CPU failure heap.
+
+  Same athermal physics as ``NNCoulombFrictionCountTime`` (free boundaries,
+  ``alpha = 1/(n_i+k)``, reset to 0, parallel toppling), but next-event
+  lookup is O(log N) via ``stored + load`` and a generation-stamped heap.
+  Prefer this backend for large Helmstetter catalogs; use the array/CUDA
+  path for ThermalOFC and cross-checks.
+  """
+
+  def __init__(self, L, k=2.0, f_s=1.0, increment=1.0, seed=0):
+    _require_numba()
+    self.L = int(L)
+    if self.L < 2:
+      raise ValueError('L must be at least 2')
+    self.k = float(k)
+    self.f_s = float(f_s)
+    self.increment = float(increment)
+    if self.k < 0:
+      raise ValueError('k must be >= 0')
+    if self.f_s <= 0 or self.increment <= 0:
+      raise ValueError('f_s and increment must be > 0')
+    self.seed = int(seed)
+    self.rng = np.random.default_rng(self.seed)
+    self.time = 0.0
+    self.load = 0.0
+    n_sites = self.L * self.L
+    self.stored = (
+        self.rng.random(n_sites) * self.f_s
+    ).astype(np.float64, copy=False)
+    self.neighbors, self.alpha = _helm_build_topology(self.L, self.k)
+    # Avalanche updates push many superseded keys before rebuild.
+    cap = max(32, 64 * n_sites)
+    self._prio = np.empty(cap, dtype=np.float64)
+    self._site = np.empty(cap, dtype=np.int32)
+    self._gen = np.empty(cap, dtype=np.int64)
+    self.generation = np.ones(n_sites, dtype=np.int64)
+    self._failed_once = np.zeros(n_sites, dtype=np.uint8)
+    self._wave = np.empty(n_sites, dtype=np.int32)
+    self._next_wave = np.empty(n_sites, dtype=np.int32)
+    self._heap_size = 0
+    self._rebuild_heap()
+
+  def _rebuild_heap(self):
+    n_sites = self.stored.size
+    size = 0
+    for i in range(n_sites):
+      size = _helm_heap_push(
+          self._prio,
+          self._site,
+          self._gen,
+          size,
+          self.f_s - self.stored[i],
+          i,
+          self.generation[i],
+      )
+    self._heap_size = size
+
+  def stress_field(self):
+    """Full stress ``stored + load`` as an ``(L, L)`` array."""
+    return (self.stored + self.load).reshape(self.L, self.L)
+
+  def set_stress(self, stress, load=0.0):
+    """Replace the stress field (full stress; ``load`` folded into stored)."""
+    field = np.asarray(stress, dtype=np.float64) + float(load)
+    if field.shape != (self.L, self.L) and field.size != self.L * self.L:
+      raise ValueError(
+          f'stress shape {field.shape} incompatible with L={self.L}'
+      )
+    self.stored = field.reshape(-1).astype(np.float64, copy=True)
+    self.load = 0.0
+    self.generation[:] = 1
+    self._rebuild_heap()
+
+  def advance(self):
+    """Topple the next event. Returns dt, size, initiator x, y."""
+    dt, size, x, y, self.load, self._heap_size = _helm_advance(
+        self.stored,
+        self.load,
+        self._prio,
+        self._site,
+        self._gen,
+        self._heap_size,
+        self.generation,
+        self.neighbors,
+        self.alpha,
+        self._failed_once,
+        self._wave,
+        self._next_wave,
+        self.f_s,
+        self.increment,
+        self.L,
+    )
+    self.time += dt
+    return dt, int(size), int(x), int(y)
+
+  def failed_ij(self):
+    """Sites that failed in the last ``advance`` call."""
+    idx = np.flatnonzero(self._failed_once)
+    if idx.size == 0:
+      return np.zeros((0, 2), dtype=np.int32)
+    return np.column_stack((idx // self.L, idx % self.L)).astype(np.int32)
 
 
 if __name__ == '__main__':
