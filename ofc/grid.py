@@ -15,6 +15,11 @@ from IPython.display import HTML, display
 
 _NN4_OFFSETS = np.array([[0, 1], [-1, 0], [1, 0], [0, -1]], dtype=np.int64)
 
+try:
+  import cupy as _cupy_module
+except ImportError:  # pragma: no cover - optional accelerator
+  _cupy_module = None
+
 
 def helmstetter_alpha(k, n_neighbors=4):
   """Helmstetter dissipation: alpha = 1 / (n_neighbors + k)."""
@@ -45,6 +50,8 @@ class BaseGrid:
       store_every=1,
       seed=None,
       periodic=False,
+      device='cpu',
+      store_failed_ij=True,
   ):
     if m is None:
       m = n
@@ -58,6 +65,8 @@ class BaseGrid:
     self.periodic = periodic
     self.seed = seed
     self.rng = np.random.default_rng(seed)
+    self.device = self._normalize_device(device)
+    self.store_failed_ij = bool(store_failed_ij)
     self.store_every = np.inf if (
         (store_every == 0) or (store_every is None)) else store_every
     self.time = 0.0
@@ -77,7 +86,36 @@ class BaseGrid:
         ),
         'seed': self.seed,
         'periodic': self.periodic,
+        'device': self.device,
+        'store_failed_ij': self.store_failed_ij,
     }
+
+  @staticmethod
+  def _normalize_device(device):
+    device = str(device).lower()
+    if device in ('cpu', 'numpy'):
+      return 'cpu'
+    if device in ('cuda', 'gpu', 'cupy'):
+      if _cupy_module is None:
+        raise ImportError(
+            'device="cuda" requires cupy; install cupy into the ofc env'
+        )
+      return 'cuda'
+    raise ValueError(f'Unsupported device {device!r}; use "cpu" or "cuda"')
+
+  @property
+  def xp(self):
+    return _cupy_module if self.device == 'cuda' else np
+
+  def to_numpy(self, array):
+    if self.device == 'cuda' and hasattr(array, 'get'):
+      return np.asarray(array.get())
+    return np.asarray(array)
+
+  def to_device(self, array, dtype=None):
+    if dtype is None:
+      return self.xp.asarray(array)
+    return self.xp.asarray(array, dtype=dtype)
 
   def run(self,
           n_steps,
@@ -86,8 +124,9 @@ class BaseGrid:
           save_split_len=None,
           split_saving_dir=None,
           ):
-    for _ in tqdm.tqdm(range(transient_steps), disable=(not display_progress)):
-      _ = self._update_step()
+    if transient_steps:
+      for _ in tqdm.tqdm(range(transient_steps), disable=(not display_progress)):
+        _ = self._update_step()
     for i in tqdm.tqdm(range(n_steps), disable=(not display_progress)):
       observables = self._update_step()
       self.observables.append(observables)
@@ -109,8 +148,9 @@ class BaseGrid:
     self.cache = self.cache.isel(time=[-1])
 
   def _create_cache(self):
+    grid_np = self.to_numpy(self.grid)
     self.cache = xr.DataArray(
-        self.grid[:, :, None].copy(),
+        grid_np[:, :, None].copy(),
         dims=('x', 'y', 'time'),
         coords={
             'x': np.arange(self.n + 2 * self.boundary_size),
@@ -120,11 +160,12 @@ class BaseGrid:
     )
 
   def _save_to_cache(self, dt):
+    grid_np = self.to_numpy(self.grid)
     self.cache = xr.concat(
         [
             self.cache,
             xr.DataArray(
-                self.grid[:, :, None],
+                grid_np[:, :, None],
                 dims=('x', 'y', 'time'),
                 coords={
                     'x': np.arange(self.n + 2 * self.boundary_size),
@@ -133,6 +174,29 @@ class BaseGrid:
                 },
             )],
         dim='time',)
+
+  def export_resume_state(self):
+    """CPU snapshot enough to continue a run bit-exactly on CPU."""
+    pending = getattr(self, '_pending_initiator', None)
+    return {
+        'grid': self.to_numpy(self.grid),
+        'threshold': self.to_numpy(self.threshold) if hasattr(
+            self, 'threshold') else None,
+        'time': float(self.time),
+        'rng_state': self.rng.bit_generator.state,
+        'pending_initiator': pending,
+        'device': self.device,
+    }
+
+  def load_resume_state(self, state):
+    """Restore lattice, thresholds, clock, and NumPy RNG from a snapshot."""
+    self.grid = self.to_device(state['grid'])
+    if state.get('threshold') is not None and hasattr(self, 'threshold'):
+      self.threshold = self.to_device(state['threshold'])
+    self.time = float(state['time'])
+    self.rng.bit_generator.state = state['rng_state']
+    self._pending_initiator = state.get('pending_initiator')
+    self._alpha_field = None
 
   def save_cache_to_file(self, save_dir: str, comment: str = '') -> None:
     """Saves the cache to a file."""
@@ -147,12 +211,13 @@ class BaseGrid:
       self.cache.to_netcdf(f)
 
   def _initialize_grid(self):
-    self.grid = self.rng.random(
+    host = self.rng.random(
         (
             self.n + 2 * self.boundary_size,
             self.m + 2 * self.boundary_size,
         )
     )
+    self.grid = self.to_device(host)
     self._define_inside_logical()
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
@@ -163,12 +228,13 @@ class BaseGrid:
         range(self.m + 2 * self.boundary_size),
         indexing='ij',
     )
-    self.inside_logical = (
+    mask = (
         (x_idxs >= self.boundary_size) &
         (x_idxs < (self.n + self.boundary_size)) &
         (y_idxs >= self.boundary_size) &
         (y_idxs < (self.m + self.boundary_size))
     )
+    self.inside_logical = self.to_device(mask)
 
   def _inside(self, array: np.ndarray):
     if self.boundary_size == 0:
@@ -342,7 +408,7 @@ class NNCoulombFrictionGrid(BaseGrid):
     else:
       self.alpha_bulk = self.alpha
     self.redistributor = redistributor
-    self.threshold = np.full_like(self.grid, self.f_s, dtype=float)
+    self.threshold = self.xp.full_like(self.grid, self.f_s, dtype=float)
     self._adjust_init_grid()
     self.grid_definitions.update({
         'f_s': self.f_s,
@@ -412,38 +478,86 @@ class NNCoulombFrictionGrid(BaseGrid):
     for xn, yn in neighbors:
       self.grid[xn, yn] += alpha * stress
 
+  def _nn4_alpha_field(self):
+    """Per-site share of released stress given to each existing neighbor."""
+    cached = getattr(self, '_alpha_field', None)
+    if cached is not None and cached.shape == self.grid.shape:
+      return cached
+    xp = self.xp
+    n0, n1 = self.grid.shape
+    if self.periodic:
+      # Four offset applications, including wraps onto the same site.
+      degree = xp.full(self.grid.shape, 4, dtype=xp.int8)
+    else:
+      degree = xp.zeros(self.grid.shape, dtype=xp.int8)
+      if n0 > 1:
+        degree[1:, :] += 1
+        degree[:-1, :] += 1
+      if n1 > 1:
+        degree[:, 1:] += 1
+        degree[:, :-1] += 1
+    if self.k is None:
+      alpha = xp.full(self.grid.shape, self.alpha_bulk, dtype=float)
+    else:
+      alpha = xp.zeros(self.grid.shape, dtype=float)
+      present = degree > 0
+      alpha[present] = 1.0 / (degree[present] + self.k)
+    self._alpha_field = alpha
+    return alpha
+
+  def _add_nn4(self, released):
+    """Add ``alpha * released`` from each source onto its nearest neighbors."""
+    xp = self.xp
+    weighted = released * self._nn4_alpha_field()
+    grid = self.grid
+    if self.periodic:
+      for dx, dy in _NN4_OFFSETS:
+        grid += xp.roll(xp.roll(weighted, int(dx), axis=0), int(dy), axis=1)
+      return
+    # (0, +1), (0, -1), (+1, 0), (-1, 0). Off-grid transfers are dropped.
+    grid[:, 1:] += weighted[:, :-1]
+    grid[:, :-1] += weighted[:, 1:]
+    grid[1:, :] += weighted[:-1, :]
+    grid[:-1, :] += weighted[1:, :]
+
   def _redistribute_failed(self, indices, stresses):
     if self.redistributor is not None:
+      idx_np = self.to_numpy(indices)
       flat = np.ravel_multi_index(
-          (indices[:, 0], indices[:, 1]), self.grid.shape
+          (idx_np[:, 0], idx_np[:, 1]), self.to_numpy(self.grid).shape
       )
-      self.redistributor.redistribute(self.grid, flat, stresses)
+      grid_np = self.to_numpy(self.grid)
+      self.redistributor.redistribute(
+          grid_np, flat, self.to_numpy(stresses)
+      )
+      self.grid = self.to_device(grid_np)
       return
-    for (x, y), stress in zip(indices, stresses):
-      self._redistribute_nn4(int(x), int(y), float(stress))
+    released = self.xp.zeros_like(self.grid)
+    released[indices[:, 0], indices[:, 1]] = stresses
+    self._add_nn4(released)
 
   def _topple(self):
-    failed_once = np.zeros_like(self.grid, dtype=bool)
-    releases = np.zeros_like(self.grid, dtype=np.int64)
+    xp = self.xp
+    failed_once = xp.zeros_like(self.grid, dtype=bool)
+    releases = xp.zeros_like(self.grid, dtype=xp.int64)
     released_stress = 0.0
     number_of_iterations = 0
     initiator_x = initiator_y = -1
 
     active_sites = self._active_mask()
-    if active_sites.any():
-      first = np.vstack(np.where(active_sites)).T[0]
+    if bool(active_sites.any()):
+      first = xp.stack(xp.where(active_sites), axis=1)[0]
       initiator_x, initiator_y = int(first[0]), int(first[1])
 
-    while active_sites.any():
-      indices = np.vstack(np.where(active_sites)).T
-      stresses = np.array(
-          [self.grid[x, y] for x, y in indices], dtype=float
-      )
+    while bool(active_sites.any()):
+      indices = xp.stack(xp.where(active_sites), axis=1)
+      xs = indices[:, 0]
+      ys = indices[:, 1]
+      stresses = self.grid[xs, ys].copy()
       released_stress += float(stresses.sum())
-      for (x, y), _ in zip(indices, stresses):
-        self.grid[x, y] = 0.0
-        failed_once[x, y] = True
-        releases[x, y] += 1
+      self.grid[xs, ys] = 0.0
+      failed_once[xs, ys] = True
+      releases[xs, ys] += 1
       self._redistribute_failed(indices, stresses)
       if not self.periodic:
         self._clean_boundary_inplace(self.grid, 0.0)
@@ -457,8 +571,9 @@ class NNCoulombFrictionGrid(BaseGrid):
     ):
       self.redistributor.maybe_update(self.rng)
 
-    avalanche_size = int(self._inside(failed_once).sum())
-    number_of_releases = int(self._inside(releases).sum())
+    avalanche_size, number_of_releases, failed_ij = self._summarize_failures(
+        failed_once, releases
+    )
     return {
         'number_of_iterations': number_of_iterations,
         'avalanche_size': avalanche_size,
@@ -466,7 +581,24 @@ class NNCoulombFrictionGrid(BaseGrid):
         'released_stress': released_stress,
         'initiator_x': initiator_x,
         'initiator_y': initiator_y,
+        'failed_ij': failed_ij,
     }
+
+  def _summarize_failures(self, failed_once, releases):
+    """Scalar avalanche stats without shipping the full lattice to host.
+
+    ``failed_ij`` is optional: building it forces a full-grid DtoH copy and
+    grows with rupture size, which dominates long production catalogs.
+    """
+    inside_failed = self._inside(failed_once)
+    inside_releases = self._inside(releases)
+    avalanche_size = int(inside_failed.sum())
+    number_of_releases = int(inside_releases.sum())
+    if self.store_failed_ij:
+      failed_ij = np.argwhere(self.to_numpy(inside_failed))
+    else:
+      failed_ij = np.zeros((0, 2), dtype=int)
+    return avalanche_size, number_of_releases, failed_ij
 
   def _adjust_init_grid(self):
     self.grid *= 0.9 * self.f_s
@@ -521,6 +653,11 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     self.anneal_thresholds = bool(anneal_thresholds)
     self.delta_th = float(delta_th)
     self._failed_sites_last = None
+    self._last_failed_ij = np.zeros((0, 2), dtype=int)
+    if self.anneal_thresholds:
+      self.threshold = self._sample_thresholds(self.threshold.shape)
+      if not self.periodic:
+        self._clean_boundary_inplace(self.threshold, self.f_s)
     self.grid_definitions.update({
         'theta': self.theta,
         'omega0': self.omega0,
@@ -533,41 +670,80 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     return self.threshold - self.grid
 
   def _athermal_dt_and_site(self):
+    xp = self.xp
     gaps = self._gaps().copy()
     if not self.periodic:
-      gaps[~self.inside_logical] = np.inf
-    flat = int(np.argmin(gaps))
-    x, y = np.unravel_index(flat, gaps.shape)
+      gaps[~self.inside_logical] = xp.inf
+    flat = int(xp.argmin(gaps))
+    # Host unravel: CuPy rejects Python int indices under NEP 50.
+    x, y = np.unravel_index(flat, tuple(int(s) for s in gaps.shape))
     x_min = float(gaps[x, y])
     if not np.isfinite(x_min):
-      return np.inf, int(x), int(y)
+      return np.inf, x, y
+    if x_min <= 0:
+      return 0.0, x, y
     if self.loading_rate == 0:
-      return np.inf, int(x), int(y)
-    return x_min / self.loading_rate, int(x), int(y)
+      return np.inf, x, y
+    return x_min / self.loading_rate, x, y
 
   def _thermal_dt_and_site(self):
-    if self.theta <= 0:
+    """Weiss et al. kMC Method 2 with time-dependent rates.
+
+    Waiting time uses the summed Boltzmann factor in their equation (5).
+    The initiator is then drawn with probability proportional to exp(-x/theta).
+    Rates are kept in log space so paper-scale omega0 and theta do not overflow.
+    """
+    if self.theta <= 0 or self.omega0 <= 0:
       return np.inf, -1, -1
+    xp = self.xp
     gaps = self._gaps()
     if not self.periodic:
       mask = self.inside_logical
+      x_vals = gaps[mask]
     else:
-      mask = np.ones_like(gaps, dtype=bool)
-    x_vals = gaps[mask]
-    log_rates = np.log(self.omega0) - x_vals / self.theta
-    max_log = np.max(log_rates)
-    weights = np.exp(log_rates - max_log)
-    total = float(weights.sum())
-    if total <= 0 or not np.isfinite(total):
+      mask = None
+      x_vals = gaps.reshape(-1)
+    if x_vals.size == 0:
       return np.inf, -1, -1
-    rate_sum = float(np.exp(max_log) * total)
+    log_r = -x_vals / self.theta
+    max_log_r = float(log_r.max())
+    if not np.isfinite(max_log_r):
+      return np.inf, -1, -1
+    weights = xp.exp(log_r - max_log_r)
+    weight_sum = float(weights.sum())
+    if weight_sum <= 0 or not np.isfinite(weight_sum):
+      return np.inf, -1, -1
+    log_s = max_log_r + float(np.log(weight_sum))
     u = float(self.rng.random())
-    # Avoid log(0).
     u = min(max(u, 1e-16), 1.0 - 1e-16)
-    dt = -np.log(u) / rate_sum
-    probs = weights / total
-    choice = int(self.rng.choice(probs.size, p=probs))
-    xs, ys = np.where(mask)
+    nlu = -np.log(u)
+    if self.loading_rate > 0:
+      log_ratio = (
+          np.log(self.loading_rate) + np.log(nlu)
+          - np.log(self.omega0) - np.log(self.theta) - log_s
+      )
+      log_inside = float(np.logaddexp(0.0, log_ratio))
+      dt = (self.theta / self.loading_rate) * log_inside
+    else:
+      log_rate_sum = np.log(self.omega0) + log_s
+      if log_rate_sum < -700.0:
+        dt = np.inf
+      else:
+        dt = nlu / float(np.exp(log_rate_sum))
+    if self.device == 'cpu':
+      probs = self.to_numpy(weights) / weight_sum
+      choice = int(self.rng.choice(probs.size, p=probs))
+    else:
+      # One host uniform + on-device CDF search avoids shipping all probs.
+      u_site = float(self.rng.random())
+      cdf = xp.cumsum(weights)
+      target = u_site * weight_sum
+      choice = int(xp.searchsorted(cdf, target, side='right'))
+      choice = min(max(choice, 0), int(weights.size) - 1)
+    if mask is None:
+      x, y = np.unravel_index(choice, gaps.shape)
+      return float(dt), int(x), int(y)
+    xs, ys = xp.where(mask)
     return float(dt), int(xs[choice]), int(ys[choice])
 
   def _drive(self):
@@ -588,21 +764,47 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       self._clean_boundary_inplace(self.grid, 0.0)
     xi, yi = initiator
     if initiator_type == 'thermal':
-      self.grid[xi, yi] = max(float(self.grid[xi, yi]), float(self.threshold[xi, yi]))
+      self.grid[xi, yi] = self.xp.maximum(
+          self.grid[xi, yi], self.threshold[xi, yi]
+      )
     self._pending_initiator = (xi, yi, initiator_type)
     return dt
+
+  def _update_step(self):
+    observables = super()._update_step()
+    observables['failed_ij'] = self._last_failed_ij
+    return observables
+
+  def _sample_thresholds(self, shape):
+    """Gaussian thresholds of mean f_s, redrawn while non-positive."""
+    if self.delta_th <= 0:
+      return self.to_device(np.full(shape, self.f_s, dtype=float))
+    values = self.f_s + self.rng.normal(0.0, self.delta_th, size=shape)
+    bad = values <= 0
+    while np.any(bad):
+      values[bad] = self.f_s + self.rng.normal(
+          0.0, self.delta_th, size=int(np.sum(bad))
+      )
+      bad = values <= 0
+    return self.to_device(values)
 
   def _anneal_site_threshold(self, x, y):
     if not self.anneal_thresholds:
       return
-    if self.delta_th <= 0:
-      self.threshold[x, y] = self.f_s
-    else:
-      self.threshold[x, y] = self.f_s + self.rng.normal(0.0, self.delta_th)
+    self.threshold[x, y] = self._sample_thresholds(1)[0]
+
+  def _anneal_sites(self, xs, ys):
+    if not self.anneal_thresholds:
+      return
+    n_sites = int(xs.shape[0])
+    if n_sites == 0:
+      return
+    self.threshold[xs, ys] = self._sample_thresholds(n_sites)
 
   def _topple(self):
-    failed_once = np.zeros_like(self.grid, dtype=bool)
-    releases = np.zeros_like(self.grid, dtype=np.int64)
+    xp = self.xp
+    failed_once = xp.zeros_like(self.grid, dtype=bool)
+    releases = xp.zeros_like(self.grid, dtype=xp.int64)
     released_stress = 0.0
     number_of_iterations = 0
 
@@ -614,20 +816,22 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       initiator_type = 'athermal'
 
     active_sites = self._active_mask()
-    if initiator_x < 0 and active_sites.any():
-      first = np.vstack(np.where(active_sites)).T[0]
+    if initiator_x < 0 and bool(active_sites.any()):
+      first = xp.stack(xp.where(active_sites), axis=1)[0]
       initiator_x, initiator_y = int(first[0]), int(first[1])
 
-    while active_sites.any():
-      indices = np.vstack(np.where(active_sites)).T
-      stresses = np.array(
-          [self.grid[x, y] for x, y in indices], dtype=float
-      )
+    while bool(active_sites.any()):
+      indices = xp.stack(xp.where(active_sites), axis=1)
+      xs = indices[:, 0]
+      ys = indices[:, 1]
+      stresses = self.grid[xs, ys].copy()
       released_stress += float(stresses.sum())
-      for (x, y), _ in zip(indices, stresses):
-        self.grid[x, y] = 0.0
-        failed_once[x, y] = True
-        releases[x, y] += 1
+      self.grid[xs, ys] = 0.0
+      failed_once[xs, ys] = True
+      releases[xs, ys] += 1
+      # Renew before redistribution so a low new threshold can
+      # re-fail inside this avalanche (OFC* annealed disorder).
+      self._anneal_sites(xs, ys)
       self._redistribute_failed(indices, stresses)
       if not self.periodic:
         self._clean_boundary_inplace(self.grid, 0.0)
@@ -641,13 +845,11 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     ):
       self.redistributor.maybe_update(self.rng)
 
-    if self.anneal_thresholds:
-      for x, y in zip(*np.where(failed_once)):
-        self._anneal_site_threshold(int(x), int(y))
-
     self._pending_initiator = None
-    avalanche_size = int(self._inside(failed_once).sum())
-    number_of_releases = int(self._inside(releases).sum())
+    avalanche_size, number_of_releases, failed_ij = self._summarize_failures(
+        failed_once, releases
+    )
+    self._last_failed_ij = failed_ij
     return {
         'number_of_iterations': number_of_iterations,
         'avalanche_size': avalanche_size,
@@ -656,6 +858,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'initiator_x': initiator_x,
         'initiator_y': initiator_y,
         'initiator_type': initiator_type,
+        'failed_ij': failed_ij,
     }
 
 
