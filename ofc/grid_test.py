@@ -452,6 +452,54 @@ class TestThermalCheckpointScript(unittest.TestCase):
     self.assertTrue(np.allclose(ath_res['dt'], ath_ref['dt']))
     self.assertTrue(np.allclose(ath_res['M0'], ath_ref['M0']))
 
+  def test_athermal_shared_across_theta(self):
+    d = 0.05
+    base = dict(
+        n=8,
+        n_events=12,
+        transient=0,
+        seed=5,
+        omega0=1e6,
+        delta_th=0.1,
+        f_s=1.0,
+        v_plate=1.0,
+        d=d,
+    )
+    params_a = thermal_run.build_params(theta=1e-3, **base)
+    params_b = thermal_run.build_params(theta=2e-3, **base)
+    with tempfile.TemporaryDirectory() as tmp:
+      old_root = thermal_run.CACHE_ROOT
+      thermal_run.CACHE_ROOT = Path(tmp)
+      try:
+        th_a, ath_a = thermal_run.run_and_cache(
+            params_a,
+            force=True,
+            checkpoint_every=100,
+            resume=False,
+            display_progress=False,
+        )
+        shared = thermal_run.find_athermal_path(params_a)
+        self.assertIsNotNone(shared)
+        self.assertTrue(shared.is_file())
+        th_b, ath_b = thermal_run.run_and_cache(
+            params_b,
+            force=False,
+            checkpoint_every=100,
+            resume=False,
+            display_progress=False,
+        )
+        progress_b = thermal_run._read_progress(
+            thermal_run.cache_dir(params_b)
+        )
+      finally:
+        thermal_run.CACHE_ROOT = old_root
+
+    self.assertEqual(len(th_a), base['n_events'])
+    self.assertEqual(len(th_b), base['n_events'])
+    self.assertTrue(np.allclose(ath_a['dt'], ath_b['dt']))
+    self.assertTrue(np.allclose(ath_a['M0'], ath_b['M0']))
+    self.assertTrue(progress_b['phases']['athermal'].get('reused'))
+
 
 def _cuda_available():
   if grid._cupy_module is None:

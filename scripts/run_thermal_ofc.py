@@ -4,6 +4,11 @@ The cache key is the full parameter set, including ``seed``. A later run with
 the same parameters loads the cache and does not simulate again. Pass
 ``--force`` to replace an existing entry. A different seed is a different key.
 
+Athermal catalogs (``theta = 0``) do not depend on the thermal temperature.
+They are stored once under the ``theta = 0`` parameter digest and reused by
+every thermal run that shares the other parameters (``n``, ``d``, ``seed``,
+…). Changing only ``--theta`` therefore does not re-simulate athermal.
+
 Mid-run checkpoints live under ``results/thermal_ofc/<digest>/`` so a crash
 keeps partial catalogs and the lattice state. Re-running the same parameters
 resumes from ``checkpoints/latest`` by default.
@@ -22,6 +27,7 @@ defaults to 0. Seed is not published; it defaults to 0.
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -106,7 +112,7 @@ def build_params(
     v_plate,
     d,
 ):
-  """Parameters that define one cached pair of catalogs."""
+  """Parameters that define one cached thermal catalog (plus shared athermal)."""
   return {
       "model": MODEL_ID,
       "n": int(n),
@@ -126,6 +132,17 @@ def build_params(
   }
 
 
+def athermal_params(params):
+  """Athermal twin of ``params`` (same lattice / seed / dissipation, θ = 0)."""
+  out = dict(params)
+  out["theta"] = _num(0.0)
+  return out
+
+
+def _params_without_theta(params):
+  return {key: value for key, value in params.items() if key != "theta"}
+
+
 def canonical_json(params):
   return json.dumps(params, sort_keys=True, separators=(",", ":"))
 
@@ -135,16 +152,69 @@ def cache_dir(params):
   return CACHE_ROOT / digest
 
 
+def athermal_cache_dir(params):
+  """Shared cache directory for the athermal catalog of this parameter family."""
+  return cache_dir(athermal_params(params))
+
+
+def _link_or_copy(src, dest):
+  dest.parent.mkdir(parents=True, exist_ok=True)
+  if dest.is_file():
+    return dest
+  try:
+    os.link(src, dest)
+  except OSError:
+    shutil.copy2(src, dest)
+  return dest
+
+
+def find_athermal_path(params):
+  """Return a finished ``athermal.joblib`` reusable for these non-θ parameters."""
+  want = _params_without_theta(params)
+  shared = athermal_cache_dir(params) / "athermal.joblib"
+  if shared.is_file():
+    return shared
+  local = cache_dir(params) / "athermal.joblib"
+  if local.is_file():
+    return local
+  if not CACHE_ROOT.is_dir():
+    return None
+  for path in CACHE_ROOT.iterdir():
+    if not path.is_dir():
+      continue
+    params_path = path / "params.json"
+    ath_path = path / "athermal.joblib"
+    if not params_path.is_file() or not ath_path.is_file():
+      continue
+    try:
+      saved = json.loads(params_path.read_text())
+    except json.JSONDecodeError:
+      continue
+    if _params_without_theta(saved) == want:
+      return ath_path
+  return None
+
+
+def _materialize_shared_athermal(params, source_path):
+  """Ensure the shared θ = 0 digest has ``athermal.joblib`` (hardlink/copy)."""
+  shared_dir = athermal_cache_dir(params)
+  shared_ath = shared_dir / "athermal.joblib"
+  shared_dir.mkdir(parents=True, exist_ok=True)
+  _write_json_atomic(shared_dir / "params.json", athermal_params(params))
+  if source_path.resolve() != shared_ath.resolve():
+    _link_or_copy(source_path, shared_ath)
+  return shared_ath
+
+
 def cache_exists(params):
   path = cache_dir(params)
   if not (path / "params.json").is_file():
     return False
   if (path / "catalogs.joblib").is_file():
     return True
-  return (
-      (path / "thermal.joblib").is_file()
-      and (path / "athermal.joblib").is_file()
-  )
+  if not (path / "thermal.joblib").is_file():
+    return False
+  return find_athermal_path(params) is not None
 
 
 def partial_exists(params):
@@ -179,10 +249,10 @@ def load_catalogs(params):
   saved = json.loads((path / "params.json").read_text())
   if canonical_json(saved) != canonical_json(params):
     raise RuntimeError(f"Cache parameter mismatch in {path}")
-  # Prefer per-phase dumps when both exist; the combined blob is larger to load.
+  # Prefer per-phase dumps; athermal may live in the shared θ = 0 digest.
   th_path = path / "thermal.joblib"
-  ath_path = path / "athermal.joblib"
-  if th_path.is_file() and ath_path.is_file():
+  ath_path = find_athermal_path(params)
+  if th_path.is_file() and ath_path is not None:
     return joblib.load(th_path), joblib.load(ath_path)
   blob = joblib.load(path / "catalogs.joblib")
   return blob["thermal"], blob["athermal"]
@@ -336,16 +406,19 @@ def load_partial_catalogs(params):
   athermal = None
   if (dest / "thermal.joblib").is_file():
     thermal = joblib.load(dest / "thermal.joblib")
-  if (dest / "athermal.joblib").is_file():
-    athermal = joblib.load(dest / "athermal.joblib")
+  ath_path = find_athermal_path(params)
+  if ath_path is not None:
+    athermal = joblib.load(ath_path)
 
   progress = _read_progress(dest)
   for phase, current in (("thermal", thermal), ("athermal", athermal)):
     if current is not None:
       continue
-    rows = load_catalog_chunks(dest, phase)
+    # Athermal chunks live in the shared θ = 0 digests when reused.
+    chunk_dest = dest if phase == "thermal" else athermal_cache_dir(params)
+    rows = load_catalog_chunks(chunk_dest, phase)
     # Backward compatible with older checkpoints that stored the full catalog.
-    legacy = dest / "checkpoints" / "latest" / "catalog_partial.joblib"
+    legacy = chunk_dest / "checkpoints" / "latest" / "catalog_partial.joblib"
     if (
         not rows
         and progress is not None
@@ -383,6 +456,33 @@ def _make_grid(theta, params, device="cpu", store_failed_ij=False):
   )
   grid.grid[:] = 0.0
   return grid
+
+
+def load_rate_lattice(params, cache, n_warmup=400, device="cpu"):
+  """Thermal lattice from checkpoint, else a short warmup (small N only)."""
+  state_path = Path(cache) / "checkpoints" / "latest" / "state.joblib"
+  grid = _make_grid(
+      params["theta"], params, device=device, store_failed_ij=False,
+  )
+  source = None
+  if state_path.is_file() and float(params["theta"]) > 0:
+    state = joblib.load(state_path)
+    if tuple(state["grid"].shape) == (int(params["n"]), int(params["n"])):
+      grid.load_resume_state(state)
+      source = f"checkpoint {state_path}"
+  if source is None:
+    if int(params["n"]) > 128:
+      raise FileNotFoundError(
+          f"No usable lattice checkpoint at {state_path}; "
+          "refuse a full-size warmup. Use the paper cache or a small N."
+      )
+    grid.run(
+        n_warmup,
+        transient_steps=max(n_warmup // 2, 1),
+        display_progress=False,
+    )
+    source = f"warmup {n_warmup} events"
+  return grid, source
 
 
 def _run_one(
@@ -517,11 +617,23 @@ def save_catalogs(params, thermal, athermal):
   dest = cache_dir(params)
   dest.mkdir(parents=True, exist_ok=True)
   _write_json_atomic(dest / "params.json", params)
-  tmp = dest / "catalogs.joblib.partial"
-  joblib.dump({"thermal": thermal, "athermal": athermal}, tmp)
-  tmp.replace(dest / "catalogs.joblib")
+  th_path = dest / "thermal.joblib"
+  if not th_path.is_file():
+    joblib.dump(thermal, th_path)
+  ath_path = find_athermal_path(params)
+  if ath_path is not None:
+    shared_ath = _materialize_shared_athermal(params, ath_path)
+    _write_json_atomic(
+        dest / "athermal_ref.json",
+        {"path": str(shared_ath), "params": athermal_params(params)},
+    )
   progress = _read_progress(dest) or {}
   phases = progress.get("phases", {})
+  ath_meta = phases.get("athermal", {})
+  if not ath_meta and ath_path is not None:
+    ath_meta = {"events_done": int(params["n_events"]), "wall_s": 0.0, "reused": True}
+    phases = dict(phases)
+    phases["athermal"] = ath_meta
   _write_json_atomic(
       dest / "progress.json",
       {
@@ -537,6 +649,45 @@ def save_catalogs(params, thermal, athermal):
       },
   )
   return dest
+
+
+def ensure_athermal(
+    params,
+    *,
+    force=False,
+    checkpoint_every=CHECKPOINT_EVERY_DEFAULT,
+    resume=True,
+    device="cpu",
+    display_progress=True,
+):
+  """Load or simulate the shared athermal catalog for this parameter family.
+
+  Returns ``(frame, wall_s, reused)``.
+  """
+  if not force:
+    existing = find_athermal_path(params)
+    if existing is not None:
+      shared = _materialize_shared_athermal(params, existing)
+      print(f"reusing athermal {shared} (from {existing})")
+      return joblib.load(shared), 0.0, True
+
+  ath_params = athermal_params(params)
+  dest = _ensure_run_dir(ath_params, force=force)
+  print(
+      f"running shared athermal seed={ath_params['seed']} n={ath_params['n']} "
+      f"device={device} -> {dest}"
+  )
+  frame, wall = _run_one(
+      0.0,
+      ath_params,
+      dest=dest,
+      phase="athermal",
+      checkpoint_every=checkpoint_every,
+      resume=resume and not force,
+      device=device,
+      display_progress=display_progress,
+  )
+  return frame, wall, False
 
 
 def run_and_cache(
@@ -566,26 +717,58 @@ def run_and_cache(
       device=device,
       display_progress=display_progress,
   )
-  athermal, wall_ath = _run_one(
-      0.0,
-      params,
-      dest=dest,
-      phase="athermal",
-      checkpoint_every=checkpoint_every,
-      resume=resume and not force,
-      device=device,
-      display_progress=display_progress,
-  )
+  if _num(params["theta"]) == 0.0:
+    # θ = 0 thermal catalog is already athermal; publish it as the shared one.
+    th_path = dest / "thermal.joblib"
+    if not th_path.is_file():
+      joblib.dump(thermal, th_path)
+    ath_path = dest / "athermal.joblib"
+    if not ath_path.is_file():
+      _link_or_copy(th_path, ath_path)
+    athermal, wall_ath, reused = thermal, 0.0, True
+    print(f"θ = 0: using thermal catalog as shared athermal at {ath_path}")
+  else:
+    athermal, wall_ath, reused = ensure_athermal(
+        params,
+        force=force,
+        checkpoint_every=checkpoint_every,
+        resume=resume and not force,
+        device=device,
+        display_progress=display_progress,
+    )
   if len(thermal) < params["n_events"] or len(athermal) < params["n_events"]:
     print(
         f"incomplete run at {dest}: thermal={len(thermal)} "
         f"athermal={len(athermal)} target={params['n_events']}"
     )
     return thermal, athermal
+  progress = _read_progress(dest) or {}
+  phases = dict(progress.get("phases") or {})
+  phases.setdefault(
+      "thermal",
+      {"events_done": int(params["n_events"]), "wall_s": float(wall_th)},
+  )
+  phases["athermal"] = {
+      "events_done": int(params["n_events"]),
+      "wall_s": float(wall_ath),
+      "reused": bool(reused),
+  }
+  _write_json_atomic(
+      dest / "progress.json",
+      {
+          "phase": "done",
+          "events_done": int(params["n_events"]),
+          "target_events": int(params["n_events"]),
+          "wall_s": float(wall_th + wall_ath),
+          "last_ckpt": progress.get("last_ckpt"),
+          "phases": phases,
+      },
+  )
   saved = save_catalogs(params, thermal, athermal)
+  reused_note = " (reused)" if reused else ""
   print(
       f"cached {saved}  thermal {len(thermal)} events in {wall_th:.1f}s, "
-      f"athermal {len(athermal)} events in {wall_ath:.1f}s"
+      f"athermal {len(athermal)} events in {wall_ath:.1f}s{reused_note}"
   )
   return thermal, athermal
 
