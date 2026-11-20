@@ -164,6 +164,8 @@ class TestThermalOFC(unittest.TestCase):
     obs = g._update_step()
     self.assertEqual(obs['initiator_type'], 'athermal')
     self.assertGreaterEqual(obs['dt'], 0.0)
+    self.assertIn('initiator_gap', obs)
+    self.assertTrue(np.isfinite(obs['initiator_gap']))
 
   def test_finite_theta_can_be_thermal(self):
     g = grid.ThermalOFCGrid(

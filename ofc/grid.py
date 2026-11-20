@@ -439,6 +439,7 @@ class NNCoulombFrictionGrid(BaseGrid):
         'initiator_x': topple_stats['initiator_x'],
         'initiator_y': topple_stats['initiator_y'],
         'initiator_type': topple_stats.get('initiator_type', 'athermal'),
+        'initiator_gap': topple_stats.get('initiator_gap', float('nan')),
     }
     return observables
 
@@ -764,15 +765,17 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       initiator_type = 'athermal'
     if not np.isfinite(dt):
       raise RuntimeError('No finite waiting time for next event')
+    xi, yi = initiator
+    # Gap at race time (before this step's loading); sets f=ω0 e^{-x/θ}.
+    initiator_gap = float(self._gaps()[xi, yi])
     self.grid = self.grid + self.loading_rate * dt
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
-    xi, yi = initiator
     if initiator_type == 'thermal':
       self.grid[xi, yi] = self.xp.maximum(
           self.grid[xi, yi], self.threshold[xi, yi]
       )
-    self._pending_initiator = (xi, yi, initiator_type)
+    self._pending_initiator = (xi, yi, initiator_type, initiator_gap)
     return dt
 
   def _update_step(self):
@@ -814,8 +817,11 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     number_of_iterations = 0
 
     pending = getattr(self, '_pending_initiator', None)
+    initiator_gap = float('nan')
     if pending is not None:
-      initiator_x, initiator_y, initiator_type = pending
+      initiator_x, initiator_y, initiator_type = pending[0], pending[1], pending[2]
+      if len(pending) > 3:
+        initiator_gap = float(pending[3])
     else:
       initiator_x = initiator_y = -1
       initiator_type = 'athermal'
@@ -863,6 +869,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'initiator_x': initiator_x,
         'initiator_y': initiator_y,
         'initiator_type': initiator_type,
+        'initiator_gap': initiator_gap,
         'failed_ij': failed_ij,
     }
 
