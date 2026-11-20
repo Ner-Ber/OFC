@@ -2,5 +2,9 @@
 *.vscode
 *.code-workspace
 *.pyc
+*.nbc
+*.nbi
+__pycache__/
+.cursor/hooks/state/
 data
 results
