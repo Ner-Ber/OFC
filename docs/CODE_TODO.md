@@ -17,7 +17,38 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 
 ## Open
 
-(add items here)
+### `thermal-epicenter-aftershock-geometry`
+- **Status:** open
+- **Added:** 2026-11-19
+- **Updated:** 2026-11-19
+- **Goal:** Quantify epicenter placement inside each rupture and aftershock–epicenter geometry, then how both depend on magnitude and temperature \(\theta\).
+- **Context:** Motivated by the Fig. 4–style maps in `scripts/run_thermal_ofc.ipynb`. Catalog rows already carry `initiator_x/y`, `failed_ij`, `avalanche_size`, `m_w`, and event times/`dt`. Paper cache `results/thermal_ofc/0d5a082c4f4e8ead` retains `failed_ij` for all events. Notebook section “Epicenter-to-rupture-edge distances vs azimuth” plots PDFs of furthest-boundary $R(\\phi)$ for the 1000 largest events (helpers: `edge_radii_by_azimuth` in `ofc/utils/statistics_utils.py`). Still open: aftershock geometry and systematic $m$/$\theta$ trends.
+- **Acceptance:**
+  - Define and document epicenter-in-rupture metrics (at least one radial / distance-to-boundary style score that distinguishes middle vs edge).
+  - For a post-mainshock window (e.g. next 200 events, or a fixed \(t/t_0\) cut): distance-to-epicenter distribution, fraction of aftershock epicenters outside the mainshock rupture, optionally conditioned on inside vs outside.
+  - Show trends vs magnitude bins at fixed \(\theta\), and vs \(\theta\) at comparable magnitude (or area) bins — using available thermal caches / \(\theta\) scan runs.
+  - Notebook or script section that produces the summary figures; do not mark done until user approves close.
+- **Key paths:**
+  - `scripts/run_thermal_ofc.ipynb` (large-shock / top-5 panels)
+  - `scripts/run_thermal_ofc.py` (catalog fields, `failed_ij`)
+  - `ofc/utils/statistics_utils.py` / `ofc/utils/figure_utils.py` (extend if helpers grow)
+  - `results/thermal_ofc/`, `results/thermal_theta_scan/`
+
+### `thermal-low-theta-athermal-fraction`
+- **Status:** in_progress
+- **Added:** 2026-11-13 15:15
+- **Updated:** 2026-11-13 15:15
+- **Goal:** Map \(P(\mathrm{athermal\ initiator})\) vs \(\theta\) and cache a few low-\(\theta\) catalogs where athermal nucleation is visible.
+- **Context:** Paper/default \(\theta=2.76\times10^{-5}\) (\(T_e\sim10^{12}\)) gives ~100% thermal initiators. Weiss \(T_e=\omega_0\theta/|\dot x|\). Small-lattice scan (\(N=32\), paper \(|\dot x|\)) shows \(p_\mathrm{ath}\) rising only for \(T_e\lesssim O(10)\), i.e. \(\theta\sim10^{-16}\)–\(10^{-18}\) with \(\omega_0=10^{13}\). Below \(\sim10^{-20}\) Method‑2 numerics look unreliable. Background runs: `results/thermal_theta_scan/n64_theta_*.log` via `scripts/run_thermal_ofc.py --n 64 --n-events 3000` for \(\theta\in\{10^{-16},3\times10^{-17},10^{-17},3\times10^{-18}\}\).
+- **Acceptance:**
+  - Table of \(p_\mathrm{ath}(\theta)\) from the \(N=64\) caches (and/or scan script output).
+  - Note on using \(T_e\sim 1\) as the design scale; exact \(p\) still empirical.
+  - Do not mark done until user approves close.
+- **Key paths:**
+  - `scripts/run_thermal_ofc.py`
+  - `ofc/grid.py` (`ThermalOFCGrid` initiator race)
+  - `results/thermal_theta_scan/`
+  - `results/thermal_ofc/` (joblib caches)
 
 ---
 
