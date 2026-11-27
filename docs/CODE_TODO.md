@@ -17,6 +17,23 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 
 ## Open
 
+### `thermal-dissipation-temperature-scan`
+- **Status:** open
+- **Added:** 2026-11-27 15:24
+- **Updated:** 2026-11-27 15:24
+- **Goal:** Test multiple temperatures \(\theta\) on more dissipative OFC lattices (higher dissipation \(d\), i.e. lower sharing parameter \(\alpha = (1 - d)/4\), or higher Helmstetter \(k = 4d/(1-d)\)) and compare aftershock location (interior vs. exterior rim vs. bulk), Omori decay, and productivity against the near-conservative Weiss et al. baseline (\(d = 4\times 10^{-5}\), \(\alpha = 0.24999\)).
+- **Context:** In the near-conservative regime (\(d = 4\times 10^{-5}, \alpha = 0.24999\)), multi-slip back-loading refills \(P(0^+)\) across the entire rupture interior (`deep_in`), so thermal exhaustion of `bulk_out` makes ~94% of first aftershocks nucleate inside `deep_in` rather than on `rim_out`. A quick \(N=96\) dissipation sweep at \(\theta = 2.76\times 10^{-5}\) indicates that once dissipation rises enough to suppress multi-slip and keep \(3\alpha \bar{\tau}_{\mathrm{slip}} < \tau_{\mathrm{th}}\) (around \(d \gtrsim 0.02\text{–}0.08\), \(\alpha \lesssim 0.245\text{–}0.23\)), interior back-loading shuts off (`P(init in)` drops toward 0%) and triggered events shift onto `rim_out`. Note on naming: the request wrote "(higher alpha)" for "more dissipative"; in `ofc/grid.py` (`NNCoulombFrictionGrid` / `ThermalOFCGrid`), higher dissipation \(d\) corresponds to **lower** \(\alpha = (1-d)/4\) (and higher \(K = 4d/(1-d)\)). Also keep in mind that larger \(d\) increases \(|\dot x| = Kv\) and shrinks the Gutenberg–Richter upper cutoff \(M_0^*\), so \(\theta\) values should be chosen both at fixed \(\theta\) and at matched Weiss parameter \(T_e = \omega_0 \theta / |\dot x|\).
+- **Acceptance:**
+  - Run and cache thermal + athermal (\(\theta = 0\)) catalogs for at least 2–3 higher dissipation values (e.g. \(d \in \{0.02, 0.08, 0.15\}\) \(\leftrightarrow \alpha \in \{0.245, 0.23, 0.2125\}\)) across a grid of temperatures \(\theta\) (covering both fixed \(\theta\) and matched \(T_e = \omega_0 \theta / |\dot x|\)).
+  - Quantify post-mainshock gap profiles and next-event / aftershock fractions (plus area-normalized enrichment) in `deep_in`, `rim_in`, `rim_out`, and `bulk_out` as a function of \((d, \theta)\).
+  - Check whether Omori decay, aftershock productivity, and rim-vs-interior crossover hold across \((d, \theta)\), and add summary plots/tables to the analysis notebook or script.
+  - Do not mark done until user approves close.
+- **Key paths:**
+  - `ofc/grid.py` (`ThermalOFCGrid`, `alpha`, `loading_rate`, `k`)
+  - `scripts/run_thermal_ofc.py` (catalog runner; add/use `--d` / `--alpha` and `--theta` flags)
+  - `scripts/run_thermal_ofc.ipynb` (aftershock geometry and snapshot analysis)
+  - `results/thermal_ofc/`
+
 ### `thermal-epicenter-aftershock-geometry`
 - **Status:** open
 - **Added:** 2026-11-19
