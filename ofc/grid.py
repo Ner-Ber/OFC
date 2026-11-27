@@ -1,6 +1,7 @@
 """OFC lattice simulation: drive, parallel avalanches, cache, and plotting."""
 
 import abc
+import copy
 import json
 import os
 import joblib
@@ -184,22 +185,22 @@ class BaseGrid:
     """CPU snapshot enough to continue a run bit-exactly on CPU."""
     pending = getattr(self, '_pending_initiator', None)
     return {
-        'grid': self.to_numpy(self.grid),
-        'threshold': self.to_numpy(self.threshold) if hasattr(
+        'grid': self.to_numpy(self.grid).copy(),
+        'threshold': self.to_numpy(self.threshold).copy() if hasattr(
             self, 'threshold') else None,
         'time': float(self.time),
-        'rng_state': self.rng.bit_generator.state,
+        'rng_state': copy.deepcopy(self.rng.bit_generator.state),
         'pending_initiator': pending,
         'device': self.device,
     }
 
   def load_resume_state(self, state):
     """Restore lattice, thresholds, clock, and NumPy RNG from a snapshot."""
-    self.grid = self.to_device(state['grid'])
+    self.grid = self.to_device(np.array(state['grid'], copy=True))
     if state.get('threshold') is not None and hasattr(self, 'threshold'):
-      self.threshold = self.to_device(state['threshold'])
+      self.threshold = self.to_device(np.array(state['threshold'], copy=True))
     self.time = float(state['time'])
-    self.rng.bit_generator.state = state['rng_state']
+    self.rng.bit_generator.state = copy.deepcopy(state['rng_state'])
     self._pending_initiator = state.get('pending_initiator')
     self._alpha_field = None
 
@@ -871,6 +872,248 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'initiator_type': initiator_type,
         'initiator_gap': initiator_gap,
         'failed_ij': failed_ij,
+    }
+
+  def capture_step_stress_frames(
+      self,
+      *,
+      pad=10,
+      crop_box=None,
+      include_next_after=True,
+      max_waves=None,
+  ):
+    """Run one exact thermal OFC step while recording wave-by-wave stress frames.
+
+    Advances the lattice bit-identically to ``_update_step()`` while capturing
+    a compact cropped stack of stress frames:
+      - frame ``0``: ``Before`` (pre-drive stress right before this event),
+      - frames ``1..W``: ``Wave 1`` .. ``Wave W`` (after each parallel toppling
+        wave during the avalanche),
+      - optional final frame ``W + 1`` (when ``include_next_after=True``):
+        ``After`` (settled post-avalanche stress reloaded to the next ``+1``
+        nucleation, computed via a non-mutating peek of ``_drive()``).
+
+    Returns a dict containing ``stress_frames`` (shape ``(n_frames, H, W)``),
+    ``cum_releases`` (shape ``(n_frames, H, W)``), ``frame_labels``,
+    ``wave_active_counts``, crop coordinates, ``observables``, and metadata.
+    """
+    xp = self.xp
+    stress_before_full = self.to_numpy(self.grid).copy()
+    prev_grid = self.grid.copy()
+
+    dt = self._drive()
+    failed_once = xp.zeros_like(self.grid, dtype=bool)
+    releases = xp.zeros_like(self.grid, dtype=xp.int64)
+    released_stress = 0.0
+    number_of_iterations = 0
+
+    pending = getattr(self, '_pending_initiator', None)
+    initiator_gap = float('nan')
+    if pending is not None:
+      initiator_x, initiator_y, initiator_type = (
+          pending[0], pending[1], pending[2]
+      )
+      if len(pending) > 3:
+        initiator_gap = float(pending[3])
+    else:
+      initiator_x = initiator_y = -1
+      initiator_type = 'athermal'
+
+    active_sites = self._active_mask()
+    if initiator_x < 0 and bool(active_sites.any()):
+      first = xp.stack(xp.where(active_sites), axis=1)[0]
+      initiator_x, initiator_y = int(first[0]), int(first[1])
+
+    wave_deltas = []
+    wave_active_xy = []
+    wave_active_counts = [0]
+
+    while bool(active_sites.any()):
+      indices = xp.stack(xp.where(active_sites), axis=1)
+      xs = indices[:, 0]
+      ys = indices[:, 1]
+      stresses = self.grid[xs, ys].copy()
+      released_stress += float(stresses.sum())
+      self.grid[xs, ys] = 0.0
+      failed_once[xs, ys] = True
+      releases[xs, ys] += 1
+      self._anneal_sites(xs, ys)
+      self._redistribute_failed(indices, stresses)
+      if not self.periodic:
+        self._clean_boundary_inplace(self.grid, 0.0)
+      number_of_iterations += 1
+
+      if max_waves is None or number_of_iterations <= int(max_waves):
+        changed = self.grid != prev_grid
+        c_idx = xp.stack(xp.where(changed), axis=1)
+        if c_idx.shape[0] > 0:
+          c_np = self.to_numpy(c_idx)
+          c_vals = self.to_numpy(self.grid[c_idx[:, 0], c_idx[:, 1]])
+        else:
+          c_np = np.zeros((0, 2), dtype=np.int64)
+          c_vals = np.zeros((0,), dtype=np.float64)
+        wave_deltas.append((c_np, c_vals))
+        wave_active_xy.append(self.to_numpy(indices))
+        wave_active_counts.append(int(indices.shape[0]))
+        prev_grid = self.grid.copy()
+
+      active_sites = self._active_mask()
+
+    if (
+        number_of_iterations > 0
+        and self.redistributor is not None
+        and hasattr(self.redistributor, 'maybe_update')
+    ):
+      self.redistributor.maybe_update(self.rng)
+
+    self._pending_initiator = None
+    avalanche_size, number_of_releases, failed_ij = self._summarize_failures(
+        failed_once, releases
+    )
+    self._last_failed_ij = failed_ij
+    self.time += dt
+
+    stress_after_full = self.to_numpy(self.grid).copy()
+    gaps_after_full = self.to_numpy(self._gaps()).copy()
+
+    # Non-mutating peek at the next (+1) nucleation so we know where the next
+    # aftershock lands and can append a settled "After" frame.
+    next_info = None
+    stress_next_full = None
+    if include_next_after:
+      post_state = self.export_resume_state()
+      try:
+        dt_next = self._drive()
+        npend = getattr(self, '_pending_initiator', None)
+        if npend is not None:
+          nix, niy, ntype = int(npend[0]), int(npend[1]), str(npend[2])
+          ngap = float(npend[3]) if len(npend) > 3 else float('nan')
+        else:
+          nix = niy = -1
+          ntype = 'athermal'
+          ngap = float('nan')
+        stress_next_full = self.to_numpy(self.grid).copy()
+        next_info = {
+            'initiator_x': nix,
+            'initiator_y': niy,
+            'initiator_type': ntype,
+            'initiator_gap': ngap,
+            'dt': float(dt_next),
+        }
+      finally:
+        self.load_resume_state(post_state)
+
+    # Determine bounding crop around failed_ij (or initiator if empty).
+    n0, n1 = stress_before_full.shape
+    b = int(self.boundary_size)
+    if crop_box is not None:
+      x0, x1, y0, y1 = (int(v) for v in crop_box)
+    else:
+      pts = (
+          np.asarray(failed_ij, dtype=int) + b
+          if failed_ij.size > 0
+          else np.array([[max(initiator_x, 0), max(initiator_y, 0)]], dtype=int)
+      )
+      pad_i = max(int(pad), 1)
+      x0 = max(0, int(pts[:, 0].min()) - pad_i)
+      x1 = min(n0, int(pts[:, 0].max()) + pad_i + 1)
+      y0 = max(0, int(pts[:, 1].min()) - pad_i)
+      y1 = min(n1, int(pts[:, 1].max()) + pad_i + 1)
+
+    h_crop, w_crop = x1 - x0, y1 - y0
+    truncated = (
+        max_waves is not None and number_of_iterations > int(max_waves)
+    )
+    n_wave_frames = len(wave_deltas)
+    n_extra_final = 1 if truncated else 0
+    n_extra_after = 1 if (include_next_after and stress_next_full is not None) else 0
+    n_frames = 1 + n_wave_frames + n_extra_final + n_extra_after
+
+    stress_frames = np.empty((n_frames, h_crop, w_crop), dtype=np.float64)
+    cum_releases = np.zeros((n_frames, h_crop, w_crop), dtype=np.int32)
+    frame_labels = ['Before']
+
+    curr_crop = stress_before_full[x0:x1, y0:y1].copy()
+    curr_rel = np.zeros((h_crop, w_crop), dtype=np.int32)
+    stress_frames[0] = curr_crop
+    cum_releases[0] = curr_rel
+
+    f_idx = 1
+    for w_i, ((c_np, c_vals), act_xy) in enumerate(
+        zip(wave_deltas, wave_active_xy), start=1
+    ):
+      if c_np.shape[0] > 0:
+        in_box = (
+            (c_np[:, 0] >= x0) & (c_np[:, 0] < x1)
+            & (c_np[:, 1] >= y0) & (c_np[:, 1] < y1)
+        )
+        if np.any(in_box):
+          curr_crop[c_np[in_box, 0] - x0, c_np[in_box, 1] - y0] = c_vals[in_box]
+      if act_xy.shape[0] > 0:
+        in_box_a = (
+            (act_xy[:, 0] >= x0) & (act_xy[:, 0] < x1)
+            & (act_xy[:, 1] >= y0) & (act_xy[:, 1] < y1)
+        )
+        if np.any(in_box_a):
+          np.add.at(
+              curr_rel,
+              (act_xy[in_box_a, 0] - x0, act_xy[in_box_a, 1] - y0),
+              1,
+          )
+      stress_frames[f_idx] = curr_crop
+      cum_releases[f_idx] = curr_rel
+      suffix = ' (final)' if (w_i == number_of_iterations) else ''
+      frame_labels.append(f'Wave {w_i}{suffix}')
+      f_idx += 1
+
+    if truncated:
+      stress_frames[f_idx] = stress_after_full[x0:x1, y0:y1]
+      cum_releases[f_idx] = self.to_numpy(releases)[x0:x1, y0:y1].astype(np.int32)
+      wave_active_counts.append(0)
+      frame_labels.append(f'Wave {number_of_iterations} (final)')
+      f_idx += 1
+
+    if n_extra_after:
+      stress_frames[f_idx] = stress_next_full[x0:x1, y0:y1]
+      cum_releases[f_idx] = self.to_numpy(releases)[x0:x1, y0:y1].astype(np.int32)
+      wave_active_counts.append(0)
+      frame_labels.append('After (+1 ready)')
+      f_idx += 1
+
+    m_w = (2.0 / 3.0) * np.log10(released_stress) if released_stress > 0 else float('nan')
+    observables = {
+        'dt': dt,
+        't': self.time,
+        'number_of_iterations': number_of_iterations,
+        'avalanche_size': avalanche_size,
+        'number_of_releases': number_of_releases,
+        's': avalanche_size,
+        'm': helmstetter_magnitude(avalanche_size),
+        'm_w': float(m_w),
+        'released_stress': released_stress,
+        'initiator_x': initiator_x,
+        'initiator_y': initiator_y,
+        'initiator_type': initiator_type,
+        'initiator_gap': initiator_gap,
+        'failed_ij': failed_ij,
+    }
+    return {
+        'stress_frames': stress_frames,
+        'cum_releases': cum_releases,
+        'frame_labels': frame_labels,
+        'wave_active_counts': np.asarray(wave_active_counts, dtype=np.int64),
+        'after_gaps_crop': gaps_after_full[x0:x1, y0:y1].copy(),
+        'crop_box': (x0, x1, y0, y1),
+        'n': int(self.n),
+        'm': int(self.m),
+        'theta': float(self.theta),
+        'omega0': float(self.omega0),
+        'loading_rate': float(self.loading_rate),
+        'alpha': float(self.alpha_bulk),
+        'd': float(1.0 - 4.0 * self.alpha_bulk),
+        'delta_th': float(self.delta_th),
+        'observables': observables,
+        'next_event': next_info,
     }
 
 
