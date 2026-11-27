@@ -604,5 +604,1085 @@ class TestCatalogStats(unittest.TestCase):
     self.assertEqual(len(t_c), len(rates))
 
 
+class TestAftershockSliceCorrelation(unittest.TestCase):
+
+  def test_rupture_center_of_mass_interior_and_periodic(self):
+    from ofc.utils import statistics_utils as su
+
+    # Asymmetric interior cluster: exact Euclidean mean.
+    interior = np.array([[10, 20], [10, 20], [10, 20], [40, 24]])
+    cx, cy = su.rupture_center_of_mass(interior, n=100)
+    self.assertAlmostEqual(cx, 17.5, places=9)
+    self.assertAlmostEqual(cy, 21.0, places=9)
+
+    # Periodic wrap across x=0 and y=0 on n=100.
+    wrapped = np.array([[98, 99], [99, 0], [0, 1], [1, 0]])
+    cx_w, cy_w = su.rupture_center_of_mass(wrapped, n=100)
+    self.assertAlmostEqual(cx_w, 99.5, places=9)
+    self.assertAlmostEqual(cy_w, 0.0, places=9)
+
+    cx_e, cy_e = su.rupture_center_of_mass(np.zeros((0, 2)), n=100)
+    self.assertTrue(np.isnan(cx_e) and np.isnan(cy_e))
+
+  def test_aftershock_cumulative_slice_correlation(self):
+    from ofc.utils import statistics_utils as su
+
+    # Origin at (99.5, 0.0) on n=100; 4 aftershocks at periodic radii 2, 4, 6, 8.
+    cx, cy = 99.5, 0.0
+    after_x = np.array([1.5, 99.5, 93.5, 99.5])  # dx = +2, 0, -6, 0
+    after_y = np.array([0.0, 4.0, 0.0, 92.0])    # dy = 0, +4, 0, -8
+    r, c_tot = su.aftershock_radial_correlation(
+        after_x, after_y, cx, cy, n=100, dr=2.0, n_phi=36, dphi_deg=10.0,
+    )
+    np.testing.assert_allclose(r, [0.0, 2.0, 4.0, 6.0, 8.0])
+    np.testing.assert_allclose(c_tot, [0.0, 0.25, 0.5, 0.75, 1.0])
+
+    # Slice and unnormalized modes match exact scaling for non-overlapping tiling.
+    _, c_slice = su.aftershock_radial_correlation(
+        after_x, after_y, cx, cy, n=100, dr=2.0, n_phi=36, dphi_deg=10.0,
+        normalize='slice',
+    )
+    np.testing.assert_allclose(c_slice, c_tot / 36.0)
+    _, c_raw = su.aftershock_radial_correlation(
+        after_x, after_y, cx, cy, n=100, dr=2.0, n_phi=36, dphi_deg=10.0,
+        normalize='none',
+    )
+    np.testing.assert_allclose(c_raw, c_tot * (4.0 / 36.0))
+
+    # 2x overlapping slices (36 centers, 20 deg width -> every point in 2 slices).
+    _, c_ov = su.aftershock_radial_correlation(
+        after_x, after_y, cx, cy, n=100, dr=2.0, n_phi=36, dphi_deg=20.0,
+    )
+    np.testing.assert_allclose(c_ov, [0.0, 0.25, 0.5, 0.75, 1.0])
+
+    # Radians parameter matches degrees.
+    _, c_rad = su.aftershock_radial_correlation(
+        after_x, after_y, cx, cy, n=100, dr=2.0, n_phi=36,
+        dphi_rad=np.deg2rad(10.0),
+    )
+    np.testing.assert_allclose(c_rad, c_tot)
+
+    # Empty input returns empty arrays.
+    r_e, c_e = su.aftershock_radial_correlation([], [], cx, cy, n=100)
+    self.assertEqual(r_e.size, 0)
+    self.assertEqual(c_e.size, 0)
+
+  def test_aftershock_connected_radial_correlation_matches_bruteforce(self):
+    from ofc.utils import statistics_utils as su
+
+    rng = np.random.default_rng(7)
+    for n in (16, 17):
+      ax = rng.integers(0, n, size=25)
+      ay = rng.integers(0, n, size=25)
+      ax[1] = ax[0]  # duplicate epicenter on same site
+      ay[1] = ay[0]
+
+      field = np.zeros((n, n), dtype=float)
+      np.add.at(field, (ax, ay), 1.0)
+      s_bar = float(field.mean())
+      half = n // 2
+      edges = np.arange(0.0, 10.0, 2.0)
+      sums = np.zeros(edges.size - 1)
+      cnts = np.zeros(edges.size - 1, dtype=int)
+      for dx in range(-half, n - half):
+        for dy in range(-half, n - half):
+          if dx == 0 and dy == 0:
+            continue
+          dist = np.hypot(dx, dy)
+          b = int(np.searchsorted(edges, dist, side='right') - 1)
+          if 0 <= b < edges.size - 1:
+            shifted = np.roll(np.roll(field, -dx, axis=0), -dy, axis=1)
+            sums[b] += float((field * shifted).mean()) - s_bar * s_bar
+            cnts[b] += 1
+      expected = sums / cnts
+
+      r, c = su.aftershock_connected_radial_correlation(
+          ax, ay, n=n, cx=3.2, cy=9.7, r_max=8.0, dr=2.0,
+      )
+      np.testing.assert_allclose(r, [1.0, 3.0, 5.0, 7.0])
+      np.testing.assert_allclose(c, expected, atol=1e-14, rtol=1e-12)
+
+      # include_zero=True prepends exact variance C(0) = <s^2> - <s>^2.
+      c0_expected = float((field * field).mean()) - s_bar * s_bar
+      r0, c0_arr = su.aftershock_connected_radial_correlation(
+          ax, ay, n=n, r_max=8.0, dr=2.0, include_zero=True,
+      )
+      self.assertEqual(r0[0], 0.0)
+      self.assertAlmostEqual(c0_arr[0], c0_expected, places=14)
+
+      # Normalization modes match exact scaling.
+      _, c_var = su.aftershock_connected_radial_correlation(
+          ax, ay, n=n, r_max=8.0, dr=2.0, include_zero=True, normalize='var',
+      )
+      self.assertAlmostEqual(c_var[0], 1.0, places=14)
+      np.testing.assert_allclose(c_var[1:], expected / c0_expected, atol=1e-14)
+      _, c_pair = su.aftershock_connected_radial_correlation(
+          ax, ay, n=n, r_max=8.0, dr=2.0, normalize='pair',
+      )
+      np.testing.assert_allclose(c_pair, expected / (s_bar * s_bar), atol=1e-12)
+
+    r_e, c_e = su.aftershock_connected_radial_correlation([], [], n=16)
+    self.assertEqual(r_e.size, 0)
+    self.assertEqual(c_e.size, 0)
+
+
+class TestAvalancheProgression(unittest.TestCase):
+
+  def test_min_distance_to_rupture_boundary(self):
+    from ofc.utils import statistics_utils as su
+
+    # 5x5 solid square at x, y in [3..7] on n=16.
+    xs, ys = np.meshgrid(np.arange(3, 8), np.arange(3, 8), indexing='ij')
+    square = np.column_stack([xs.ravel(), ys.ravel()])
+
+    # On boundary -> 0.0; one outside -> 1.0; center (5, 5) strictly inside -> 2.0.
+    self.assertAlmostEqual(
+        su.min_distance_to_rupture_boundary(3, 5, square, n=16), 0.0
+    )
+    self.assertAlmostEqual(
+        su.min_distance_to_rupture_boundary(2, 5, square, n=16), 1.0
+    )
+    self.assertAlmostEqual(
+        su.min_distance_to_rupture_boundary(5, 5, square, n=16), 2.0
+    )
+
+    # Periodic wrap across corner on n=10: site (0, 0) to boundary (9, 9) -> sqrt(2).
+    single = np.array([[9, 9]])
+    self.assertAlmostEqual(
+        su.min_distance_to_rupture_boundary(0, 0, single, n=10), np.sqrt(2.0)
+    )
+
+    # Empty or full-lattice rupture -> NaN.
+    self.assertTrue(
+        np.isnan(su.min_distance_to_rupture_boundary(0, 0, np.zeros((0, 2)), n=8))
+    )
+    self.assertTrue(
+        np.isnan(su.min_distance_to_rupture_boundary(0, 0, None, n=8))
+    )
+    fx, fy = np.meshgrid(np.arange(4), np.arange(4), indexing='ij')
+    full = np.column_stack([fx.ravel(), fy.ravel()])
+    self.assertTrue(
+        np.isnan(su.min_distance_to_rupture_boundary(0, 0, full, n=4))
+    )
+
+  def test_rupture_boundary_segments_periodic_and_holes(self):
+    from ofc.utils import figure_utils as fu
+
+    # Single site -> 4 unit edges forming a 1x1 box.
+    segs_one = fu.rupture_boundary_segments(np.array([[3, 4]]), n=10)
+    self.assertEqual(segs_one.shape, (4, 2, 2))
+
+    # Two periodic neighbors across x=0 / x=9 -> 6 outer edges (shared seam omitted).
+    segs_wrap = fu.rupture_boundary_segments(np.array([[0, 5], [9, 5]]), n=10)
+    self.assertEqual(segs_wrap.shape, (6, 2, 2))
+
+    # 3x3 ring with center hole -> 12 outer + 4 inner = 16 edges.
+    ring = np.array([
+        [x, y] for x in (4, 5, 6) for y in (4, 5, 6) if not (x == 5 and y == 5)
+    ])
+    segs_ring = fu.rupture_boundary_segments(ring, n=12)
+    self.assertEqual(segs_ring.shape, (16, 2, 2))
+
+    # Empty / None -> (0, 2, 2).
+    self.assertEqual(fu.rupture_boundary_segments(None, n=8).shape, (0, 2, 2))
+    self.assertEqual(
+        fu.rupture_boundary_segments(np.zeros((0, 2), dtype=int), n=8).shape,
+        (0, 2, 2),
+    )
+
+  def test_plot_avalanche_progression_cumulative_and_titles(self):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    from ofc.utils import figure_utils as fu
+
+    # 4 events on n=20 covering: solid square, inside single-site, periodic wrap,
+    # and adjacent exterior site.
+    xs, ys = np.meshgrid(np.arange(4, 9), np.arange(4, 9), indexing='ij')
+    sq = np.column_stack([xs.ravel(), ys.ravel()])
+    events = [
+        {
+            'dt': 1e-3, 't': 10.0, 'avalanche_size': len(sq), 'm_w': 1.5,
+            'initiator_x': 5, 'initiator_y': 5, 'failed_ij': sq,
+        },
+        {
+            'dt': 5e-12, 't': 10.0 + 5e-12, 'avalanche_size': 1, 'm_w': 0.0,
+            'initiator_x': 6, 'initiator_y': 6, 'failed_ij': np.array([[6, 6]]),
+        },
+        {
+            'dt': 2e-6, 't': 10.0 + 2e-6, 'avalanche_size': 2, 'm_w': 0.2,
+            'initiator_x': 0, 'initiator_y': 6,
+            'failed_ij': np.array([[0, 6], [19, 6]]),
+        },
+        {
+            'dt': 0.0, 't': 10.0 + 2e-6, 'avalanche_size': 1, 'm_w': -0.1,
+            'initiator_x': 19, 'initiator_y': 7,
+            'failed_ij': np.array([[19, 7]]),
+        },
+    ]
+
+    # Verify default (zoom=False) shows the entire grid without cropping.
+    fig = fu.plot_avalanche_progression(
+        events, n=20, omega0=1e13, theta=2.76e-5, d=1e-3, ncols=3, show=False,
+    )
+    try:
+      # 2x3 subplot axes + 1 colorbar axis; 4 visible subplots, 2 hidden.
+      panel_axes = [ax for ax in fig.axes if ax.get_label() != '<colorbar>']
+      visible = [ax for ax in panel_axes if ax.get_visible()]
+      self.assertEqual(len(visible), 4)
+      self.assertEqual(visible[0].get_xlim(), (-0.5, 19.5))
+      self.assertEqual(visible[0].get_ylim(), (-0.5, 19.5))
+
+      for k, ax in enumerate(visible):
+        line_colls = [c for c in ax.collections if isinstance(c, LineCollection)]
+        # Each frame k shows k+1 boundaries and k+1 epicenter scatter collections.
+        self.assertEqual(len(line_colls), k + 1)
+        scatter_colls = [
+            c for c in ax.collections if not isinstance(c, LineCollection)
+        ]
+        self.assertEqual(len(scatter_colls), k + 1)
+        # Matching color for each event's boundary and epicenter.
+        for j in range(k + 1):
+          np.testing.assert_allclose(
+              line_colls[j].get_colors()[0],
+              scatter_colls[j].get_facecolors()[0],
+              atol=1e-6,
+          )
+
+      # Verify titles mention time and shortest distance with in/out labels.
+      self.assertIn('(first)', visible[0].get_title())
+      self.assertIn('2.00', visible[1].get_title())
+      self.assertIn('(in)', visible[1].get_title())
+      self.assertIn('6.00', visible[2].get_title())
+      self.assertIn('(out)', visible[2].get_title())
+      self.assertIn('1.00', visible[3].get_title())
+      self.assertIn('(out)', visible[3].get_title())
+      self.assertIn(r'\Delta t = 0', visible[3].get_title())
+    finally:
+      plt.close(fig)
+
+    # Also accepts DataFrame input, prev_event (grey), and raw unzoomed mode.
+    prev_ev = {
+        'dt': 1e-4, 't': 10.0 - 1e-3, 'avalanche_size': 1, 'm_w': 0.0,
+        'initiator_x': 2, 'initiator_y': 5, 'failed_ij': np.array([[2, 5]]),
+    }
+    df = pd.DataFrame(events)
+    # Default (prev_in_all_frames=False): grey prev_event shown only in frame #0.
+    fig_prev = fu.plot_avalanche_progression(
+        df, prev_event=prev_ev, n=20, omega0=1e13, show=False,
+    )
+    try:
+      panel_axes = [ax for ax in fig_prev.axes if ax.get_label() != '<colorbar>']
+      visible = [ax for ax in panel_axes if ax.get_visible()]
+      self.assertEqual(len(visible), 4)
+      # Frame 0 includes grey prev_event + event #0 (2 boundaries, 2 epicenters)
+      # and reports distance from #0 epicenter (5, 5) to prev (2, 5) = 3.00 (out).
+      lc0 = [c for c in visible[0].collections if isinstance(c, LineCollection)]
+      sc0 = [c for c in visible[0].collections if not isinstance(c, LineCollection)]
+      self.assertEqual(len(lc0), 2)
+      self.assertEqual(len(sc0), 2)
+      np.testing.assert_allclose(lc0[0].get_colors()[0], sc0[0].get_facecolors()[0], atol=1e-6)
+      self.assertIn('3.00', visible[0].get_title())
+      self.assertIn('(out)', visible[0].get_title())
+      self.assertNotIn('(first)', visible[0].get_title())
+      # Frame 1 has only #0 + #1 (2 boundaries; grey prev_event is frame #0 only).
+      lc1 = [c for c in visible[1].collections if isinstance(c, LineCollection)]
+      self.assertEqual(len(lc1), 2)
+    finally:
+      plt.close(fig_prev)
+
+    fig_all_frames = fu.plot_avalanche_progression(
+        df, prev_event=prev_ev, prev_in_all_frames=True, n=20,
+        zoom=False, center_periodic=False, show=False,
+    )
+    try:
+      panel_axes = [ax for ax in fig_all_frames.axes if ax.get_label() != '<colorbar>']
+      visible = [ax for ax in panel_axes if ax.get_visible()]
+      # Carried forward to frame 1: prev + #0 + #1 = 3 boundaries.
+      self.assertEqual(len([c for c in visible[0].collections if isinstance(c, LineCollection)]), 2)
+      self.assertEqual(len([c for c in visible[1].collections if isinstance(c, LineCollection)]), 3)
+    finally:
+      plt.close(fig_all_frames)
+
+    with self.assertRaises(ValueError):
+      fu.plot_avalanche_progression([], n=20, show=False)
+
+  def test_plot_shock_snapshot_grid_full_grid_mode(self):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from ofc.utils import figure_utils as fu
+
+    n = 32
+    before_gaps = np.full((n, n), 0.2, dtype=np.float64)
+    after_gaps = before_gaps.copy()
+    after_gaps[10:14, 10:14] = 0.9
+    fij = np.argwhere(after_gaps > 0.5)
+    theta, omega0 = 1e-3, 1e6
+    ev = {
+        'dt': 1e-6, 't': 1.0, 'avalanche_size': len(fij), 'm_w': 1.0,
+        'initiator_x': 11, 'initiator_y': 11, 'failed_ij': fij,
+        'before': {
+            'gaps': before_gaps,
+            'log10_f': (np.log(omega0) - before_gaps / theta) / np.log(10.0),
+        },
+        'after': {
+            'gaps': after_gaps,
+            'log10_f': (np.log(omega0) - after_gaps / theta) / np.log(10.0),
+        },
+    }
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], field_key='gaps', cmap='RdBu_r', cbar_label='dgap',
+        title='full', n=n, theta=theta, d=0.05, omega0=omega0,
+        loading_rate=1e-4, n_inter=1, zoom=False, show=False,
+    )
+    try:
+      panel_axes = [ax for ax in fig.axes if ax.get_label() != '<colorbar>']
+      self.assertEqual(panel_axes[0].get_xlim(), (-0.5, n - 0.5))
+      self.assertEqual(panel_axes[0].get_ylim(), (-0.5, n - 0.5))
+      # Color scale must reflect the ~0.7 gap jump, not collapse to ~0 on full grid.
+      vmin, vmax = panel_axes[0].images[0].get_clim()
+      self.assertGreater(vmax, 0.5)
+      self.assertAlmostEqual(vmin, -vmax, places=6)
+    finally:
+      plt.close(fig)
+
+  def test_plot_shock_snapshot_grid_colorscale_options(self):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.colors as mcolors
+    import matplotlib.pyplot as plt
+    from ofc.utils import figure_utils as fu
+
+    n = 24
+    before_gaps = np.full((n, n), 0.3, dtype=np.float64)
+    after_gaps = before_gaps.copy()
+    after_gaps[8:12, 8:12] = 0.9    # +0.6 gap jump inside rupture
+    after_gaps[12:14, 8:12] = 0.1   # -0.2 gap drop on rim
+    fij = np.argwhere(after_gaps > 0.5)
+    theta, omega0 = 1e-3, 1e6
+    ev = {
+        'dt': 1e-6, 't': 1.0, 'avalanche_size': len(fij), 'm_w': 1.0,
+        'initiator_x': 9, 'initiator_y': 9, 'failed_ij': fij,
+        'before': {
+            'gaps': before_gaps,
+            'log10_f': (np.log(omega0) - before_gaps / theta) / np.log(10.0),
+        },
+        'after': {
+            'gaps': after_gaps,
+            'log10_f': (np.log(omega0) - after_gaps / theta) / np.log(10.0),
+        },
+    }
+    base_kw = dict(
+        field_key='gaps', cmap='RdBu_r', cbar_label='dgap', title='test',
+        n=n, theta=theta, d=0.05, omega0=omega0, loading_rate=1e-4,
+        n_inter=1, zoom=True, show=False,
+    )
+
+    def _first_img(fig):
+      panel_axes = [ax for ax in fig.axes if ax.get_label() != '<colorbar>']
+      return panel_axes[0].images[0]
+
+    # Scalar vclip -> symmetric (-v, +v); tuple & half-open vclip; explicit vmin/vmax.
+    fig = fu.plot_shock_snapshot_grid([ev], [1e-12], vclip=0.5, **base_kw)
+    try:
+      self.assertEqual(_first_img(fig).get_clim(), (-0.5, 0.5))
+    finally:
+      plt.close(fig)
+
+    fig = fu.plot_shock_snapshot_grid([ev], [1e-12], vclip=(-0.25, 0.75), **base_kw)
+    try:
+      self.assertEqual(_first_img(fig).get_clim(), (-0.25, 0.75))
+    finally:
+      plt.close(fig)
+
+    fig = fu.plot_shock_snapshot_grid([ev], [1e-12], vmin=-0.1, vmax=0.4, **base_kw)
+    try:
+      self.assertEqual(_first_img(fig).get_clim(), (-0.1, 0.4))
+    finally:
+      plt.close(fig)
+
+    fig = fu.plot_shock_snapshot_grid([ev], [1e-12], vmax=0.35, **base_kw)
+    try:
+      self.assertEqual(_first_img(fig).get_clim(), (-0.35, 0.35))
+    finally:
+      plt.close(fig)
+
+    # symlog (auto linthresh and explicit linthresh/linscale).
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], color_scale='symlog', vclip=1.0, linthresh=0.05,
+        linscale=0.5, **base_kw,
+    )
+    try:
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.SymLogNorm)
+      self.assertAlmostEqual(norm.linthresh, 0.05)
+      expected_norm = mcolors.SymLogNorm(
+          linthresh=0.05, linscale=0.5, vmin=-1.0, vmax=1.0, base=10,
+      )
+      self.assertAlmostEqual(float(norm(0.05)), float(expected_norm(0.05)), places=6)
+      self.assertEqual(_first_img(fig).get_clim(), (-1.0, 1.0))
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    fig = fu.plot_shock_snapshot_grid([ev], [1e-12], color_scale='symlog', **base_kw)
+    try:
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.SymLogNorm)
+      self.assertGreater(norm.linthresh, 0.0)
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    # log (positive bounds, explicit and auto).
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], color_scale='log', vmin=1e-2, vmax=1.0, **base_kw,
+    )
+    try:
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.LogNorm)
+      self.assertEqual(_first_img(fig).get_clim(), (1e-2, 1.0))
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    fig = fu.plot_shock_snapshot_grid([ev], [1e-12], color_scale='log', **base_kw)
+    try:
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.LogNorm)
+      lo, hi = _first_img(fig).get_clim()
+      self.assertGreater(lo, 0.0)
+      self.assertGreater(hi, lo)
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    # twoslope (asymmetric diverging bounds around vcenter).
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], color_scale='twoslope', vcenter=0.0, **base_kw,
+    )
+    try:
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.TwoSlopeNorm)
+      lo, hi = _first_img(fig).get_clim()
+      self.assertAlmostEqual(lo, -0.2, places=6)
+      self.assertAlmostEqual(hi, 0.6, places=6)
+      self.assertEqual(norm.vcenter, 0.0)
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    # power norm with gamma.
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], color_scale='power', gamma=0.5, vclip=0.8, **base_kw,
+    )
+    try:
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.PowerNorm)
+      self.assertAlmostEqual(norm.gamma, 0.5)
+      self.assertEqual(_first_img(fig).get_clim(), (-0.8, 0.8))
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    # Custom Normalize instance (with and without preset limits; caller untouched).
+    custom_unset = mcolors.SymLogNorm(linthresh=0.02)
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], color_scale=custom_unset, **base_kw,
+    )
+    try:
+      self.assertIsNone(custom_unset.vmin)
+      self.assertIsNone(custom_unset.vmax)
+      norm = _first_img(fig).norm
+      self.assertIsInstance(norm, mcolors.SymLogNorm)
+      self.assertGreater(norm.vmax, 0.5)
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    custom_centered = mcolors.CenteredNorm(vcenter=0.0)
+    fig = fu.plot_shock_snapshot_grid(
+        [ev], [1e-12], color_scale=custom_centered, **base_kw,
+    )
+    try:
+      self.assertIsNone(custom_centered.halfrange)
+      lo, hi = _first_img(fig).get_clim()
+      self.assertAlmostEqual(lo, -hi, places=6)
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    # Validation errors.
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid([ev], [1e-12], vclip=0.5, vmin=-0.5, **base_kw)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid([ev], [1e-12], color_scale='bogus', **base_kw)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid([ev], [1e-12], color_scale='log', vmin=-1.0, vmax=1.0, **base_kw)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid(
+          [ev], [1e-12], color_scale=mcolors.Normalize(vmin=-1, vmax=1), vclip=1.0, **base_kw,
+      )
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid(
+          [ev], [1e-12], color_scale='twoslope', vmin=0.1, vmax=0.5, vcenter=0.0, **base_kw,
+      )
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid([ev], [1e-12], clip_percentile=0.0, **base_kw)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_grid([ev], [1e-12], vmin=0.5, vmax=0.5, **base_kw)
+
+  def test_plot_shock_snapshot_rate_vs_gap(self):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from ofc.utils import figure_utils as fu
+
+    n = 12
+    theta, omega0 = 1e-3, 1e6
+    rng = np.random.default_rng(123)
+    specs = [
+        (4.10, 100),  # idx 0 (main) -> #1
+        (0.05, 1),    # idx 1 (+1)   -> excluded
+        (0.35, 3),    # idx 2 (+2)   -> #4
+        (0.20, 2),    # idx 3 (+3)   -> excluded
+        (0.45, 4),    # idx 4 (+4)   -> #3
+        (2.75, 40),   # idx 5 (+5)   -> #2
+    ]
+    events = []
+    for k, (mw, area) in enumerate(specs):
+      bg = rng.uniform(0.01, 0.8, size=(n, n))
+      bg[2, 3] = 0.0  # initiator at zero gap before event
+      ag = bg.copy()
+      ag[2, 3] = 0.4 + 0.05 * k
+      ag[2, 4] = max(0.0, bg[2, 4] - 0.1)
+      fij = np.array([[2, 3], [2, 4]], dtype=int)
+      events.append({
+          'm_w': mw,
+          'avalanche_size': area,
+          'initiator_x': 2,
+          'initiator_y': 3,
+          'failed_ij': fij,
+          'before': {
+              'gaps': bg,
+              'log10_f': (np.log(omega0) - bg / theta) / np.log(10.0),
+          },
+          'after': {
+              'gaps': ag,
+              'log10_f': (np.log(omega0) - ag / theta) / np.log(10.0),
+          },
+      })
+
+    # Default: 4 rows x 2 subplots (Before / After), one row per biggest event.
+    fig = fu.plot_shock_snapshot_rate_vs_gap(
+        events, n=n, theta=theta, d=0.05, omega0=omega0,
+        n_biggest=4, sites='all', max_points=50, show=False,
+    )
+    try:
+      self.assertEqual(len(fig.axes), 8)
+      self.assertEqual(fig.axes[0].get_title(), 'Before event')
+      self.assertEqual(fig.axes[1].get_title(), 'After event')
+      # Each subplot has 1 site scatter + 1 initiator star.
+      for ax in fig.axes:
+        self.assertEqual(len(ax.collections), 2)
+      # Row order on left column: main, +5, +4, +2.
+      row_labels = [fig.axes[2 * r].get_ylabel() for r in range(4)]
+      self.assertTrue(row_labels[0].startswith('main\n'))
+      self.assertTrue(row_labels[1].startswith('+5\n'))
+      self.assertTrue(row_labels[2].startswith('+4\n'))
+      self.assertTrue(row_labels[3].startswith('+2\n'))
+      fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    # split_inside_outside=True: 4x2 grid with 2 separate scatters (outside + inside) + initiator.
+    fig_io = fu.plot_shock_snapshot_rate_vs_gap(
+        events, n=n, theta=theta, d=0.05, omega0=omega0,
+        n_biggest=4, sites='all', split_inside_outside=True,
+        max_points=50, show=False,
+    )
+    try:
+      self.assertEqual(len(fig_io.axes), 8)
+      self.assertEqual(fig_io.axes[0].get_title(), 'Before event')
+      self.assertEqual(fig_io.axes[1].get_title(), 'After event')
+      for ax in fig_io.axes:
+        # outside scatter + inside scatter + initiator star = 3 collections.
+        self.assertEqual(len(ax.collections), 3)
+        # Inside scatter has exact 2 failed sites (not lost to subsampling).
+        self.assertEqual(ax.collections[1].get_offsets().shape[0], 2)
+      leg_labels = [t.get_text() for t in fig_io.axes[0].get_legend().get_texts()]
+      self.assertEqual(leg_labels, ['outside avalanche', 'inside avalanche', 'initiator'])
+      fig_io.canvas.draw()
+    finally:
+      plt.close(fig_io)
+
+    # sites='changed' and sites='failed' work cleanly, including on-the-fly log10_f.
+    stripped = [
+        {
+            **ev,
+            'before': {'gaps': ev['before']['gaps']},
+            'after': {'gaps': ev['after']['gaps']},
+        }
+        for ev in events
+    ]
+    for mode in ('changed', 'failed'):
+      fig_m = fu.plot_shock_snapshot_rate_vs_gap(
+          stripped, n=n, theta=theta, d=0.05, omega0=omega0,
+          n_biggest=4, sites=mode, mark_initiators=False, show=False,
+      )
+      try:
+        self.assertEqual(len(fig_m.axes), 8)
+        for ax in fig_m.axes:
+          self.assertEqual(len(ax.collections), 1)
+          self.assertEqual(ax.collections[0].get_offsets().shape[0], 2)
+        fig_m.canvas.draw()
+      finally:
+        plt.close(fig_m)
+
+    # Validation errors.
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_rate_vs_gap([], n=n, theta=theta, d=0.05, show=False)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_rate_vs_gap(events, n=n, theta=theta, d=0.05, sites='bogus', show=False)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_rate_vs_gap(
+          events, n=n, theta=theta, d=0.05, sites='failed', split_inside_outside=True, show=False,
+      )
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_rate_vs_gap(events, n=n, theta=theta, d=0.05, rank_by='bogus', show=False)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_rate_vs_gap(events, n=n, theta=theta, d=0.05, n_biggest=0, show=False)
+    with self.assertRaises(ValueError):
+      fu.plot_shock_snapshot_rate_vs_gap(events, n=n, theta=theta, d=0.05, max_points=0, show=False)
+
+  def test_rupture_boundary_polylines_matches_segments(self):
+    from ofc.utils import figure_utils as fu
+
+    def _expand_poly(ys, xs):
+      edges = set()
+      for i in range(len(ys) - 1):
+        if ys[i] is None or ys[i + 1] is None:
+          continue
+        y0, x0 = int(round(2 * ys[i])), int(round(2 * xs[i]))
+        y1, x1 = int(round(2 * ys[i + 1])), int(round(2 * xs[i + 1]))
+        dy, dx = y1 - y0, x1 - x0
+        steps = max(abs(dy), abs(dx)) // 2
+        sy, sx = dy // steps, dx // steps
+        for s in range(steps):
+          a = (y0 + s * sy, x0 + s * sx)
+          b = (y0 + (s + 1) * sy, x0 + (s + 1) * sx)
+          e = (min(a, b), max(a, b))
+          self.assertNotIn(e, edges)
+          edges.add(e)
+      return edges
+
+    def _segs_edges(segs):
+      edges = set()
+      for s in segs:
+        a = (int(round(2 * s[0, 0])), int(round(2 * s[0, 1])))
+        b = (int(round(2 * s[1, 0])), int(round(2 * s[1, 1])))
+        edges.add((min(a, b), max(a, b)))
+      return edges
+
+    cases = [
+        (10, [[5, 5]], 0, 0),
+        (10, [[3, 3], [3, 4], [4, 3], [4, 4]], 0, 0),
+        (10, [[3, 3], [4, 4]], 0, 0),
+        (10, [[x, y] for x in range(2, 5) for y in range(2, 5) if not (x == 3 and y == 3)], 2, 3),
+        (10, [[0, 0], [0, 9], [9, 0], [9, 9]], 0, 0),
+        (10, [[0, y] for y in range(10)], 0, 0),
+        (4, [[x, y] for x in range(4) for y in range(4)], 0, 0),
+    ]
+    for n_c, pts, ox, oy in cases:
+      segs = fu.rupture_boundary_segments(pts, n_c, ox=ox, oy=oy)
+      ys, xs = fu.rupture_boundary_polylines(pts, n_c, ox=ox, oy=oy)
+      self.assertEqual(_expand_poly(ys, xs), _segs_edges(segs))
+
+    # Collinear simplification collapses a 2x2 square to 5 vertices (4 corners + close).
+    ys2, xs2 = fu.rupture_boundary_polylines(
+        [[3, 3], [3, 4], [4, 3], [4, 4]], n=10
+    )
+    self.assertEqual(len(ys2), 5)
+    self.assertEqual(len(xs2), 5)
+
+    # Empty / None input -> empty lists.
+    self.assertEqual(fu.rupture_boundary_polylines(None, n=8), ([], []))
+    self.assertEqual(
+        fu.rupture_boundary_polylines(np.zeros((0, 2), dtype=int), n=8), ([], [])
+    )
+
+  def test_plot_avalanche_progression_plotly(self):
+    from ofc.utils import figure_utils as fu
+
+    xs, ys = np.meshgrid(np.arange(4, 9), np.arange(4, 9), indexing='ij')
+    sq = np.column_stack([xs.ravel(), ys.ravel()])
+    prev_ev = {
+        'dt': 1e-4, 't': 10.0 - 1e-3, 'avalanche_size': 1, 'm_w': 0.0,
+        'initiator_x': 2, 'initiator_y': 5, 'failed_ij': np.array([[2, 5]]),
+    }
+    events = [
+        {
+            'dt': 1e-3, 't': 10.0, 'avalanche_size': len(sq), 'm_w': 1.5,
+            'initiator_x': 5, 'initiator_y': 5, 'failed_ij': sq,
+        },
+        {
+            'dt': 5e-12, 't': 10.0 + 5e-12, 'avalanche_size': 1, 'm_w': 0.0,
+            'initiator_x': 6, 'initiator_y': 6, 'failed_ij': np.array([[6, 6]]),
+        },
+        {
+            'dt': 2e-6, 't': 10.0 + 2e-6, 'avalanche_size': 2, 'm_w': 0.2,
+            'initiator_x': 0, 'initiator_y': 6,
+            'failed_ij': np.array([[0, 6], [19, 6]]),
+        },
+        {
+            'dt': 0.0, 't': 10.0 + 2e-6, 'avalanche_size': 1, 'm_w': -0.1,
+            'initiator_x': 19, 'initiator_y': 7,
+            'failed_ij': np.array([[19, 7]]),
+        },
+    ]
+
+    fig = fu.plot_avalanche_progression_plotly(
+        pd.DataFrame(events),
+        prev_event=prev_ev,
+        prev_in_all_frames=False,
+        n=20,
+        omega0=1e13,
+        theta=2.76e-5,
+        d=1e-3,
+        show=False,
+    )
+    # 2 prev traces + 4 boundary traces + 1 cumulative epi + 1 current epi = 8 traces.
+    self.assertEqual(len(fig.data), 8)
+    self.assertEqual(len(fig.frames), 4)
+    # Full grid by default, equal aspect ratio, and zoom/pan preserved via uirevision.
+    self.assertEqual(tuple(fig.layout.xaxis.range), (-0.5, 19.5))
+    self.assertEqual(tuple(fig.layout.yaxis.range), (-0.5, 19.5))
+    self.assertEqual(fig.layout.yaxis.scaleanchor, 'x')
+    self.assertEqual(fig.layout.uirevision, 'constant')
+    # Slider + single-step + playback buttons present.
+    self.assertEqual(len(fig.layout.sliders), 1)
+    self.assertEqual(len(fig.layout.sliders[0].steps), 4)
+    btn_labels = [b.label for b in fig.layout.updatemenus[0].buttons]
+    self.assertEqual(btn_labels[:2], ['◀ −1', '+1 ▶'])
+    self.assertIn('▶ Play', btn_labels)
+    self.assertIn('⏸ Pause', btn_labels)
+    self.assertEqual(list(fig.layout.updatemenus[0].buttons[0].args[0]), ['0'])
+    self.assertEqual(list(fig.layout.updatemenus[0].buttons[1].args[0]), ['1'])
+
+    for k, fr in enumerate(fig.frames):
+      # Frames must not overwrite xaxis/yaxis range so user zoom persists.
+      self.assertIsNone(fr.layout.xaxis.range)
+      self.assertIsNone(fr.layout.yaxis.range)
+      # Per-frame single-step buttons point to k-1 and k+1 (clamped to bounds).
+      f_btns = fr.layout.updatemenus[0].buttons
+      self.assertEqual(f_btns[0].label, '◀ −1')
+      self.assertEqual(f_btns[1].label, '+1 ▶')
+      self.assertEqual(list(f_btns[0].args[0]), [str(max(k - 1, 0))])
+      self.assertEqual(list(f_btns[1].args[0]), [str(min(k + 1, 3))])
+      # prev traces visible on frame 0 only.
+      self.assertEqual(fr.data[0].visible, k == 0)
+      self.assertEqual(fr.data[1].visible, k == 0)
+      # Boundary j visible iff j <= k.
+      for j in range(4):
+        self.assertEqual(fr.data[2 + j].visible, j <= k)
+      # Cumulative epicenters grow 1..4; current marker has scalar matching color.
+      self.assertEqual(len(fr.data[6].x), k + 1)
+      self.assertEqual(list(fr.data[7].x), [events[k]['initiator_y']])
+      self.assertEqual(list(fr.data[7].y), [events[k]['initiator_x']])
+      self.assertIsInstance(fr.data[7].marker.color, str)
+      self.assertEqual(fr.data[7].marker.color, fig.data[2 + k].line.color)
+
+    # Frame titles carry metrics (distance to prev on #0, in/out labels, dt=0 on #3).
+    self.assertIn('3.00 (out)', fig.frames[0].layout.title.text)
+    self.assertIn('2.00 (in)', fig.frames[1].layout.title.text)
+    self.assertIn('6.00 (out)', fig.frames[2].layout.title.text)
+    self.assertIn('Δt = 0', fig.frames[3].layout.title.text)
+
+    # prev_in_all_frames=True keeps prev traces visible on every frame.
+    fig_all = fu.plot_avalanche_progression_plotly(
+        events, prev_event=prev_ev, prev_in_all_frames=True, n=20, show=False,
+    )
+    self.assertTrue(all(fr.data[0].visible and fr.data[1].visible for fr in fig_all.frames))
+
+    # No prev_event + zoom=True + large event count (>25 adds milestone annotations).
+    many = [
+        {
+            'dt': 1e-3, 't': float(i), 'avalanche_size': 1, 'm_w': 0.1,
+            'initiator_x': 5 + (i % 4), 'initiator_y': 5 + (i // 8),
+            'failed_ij': np.array([[5 + (i % 4), 5 + (i // 8)]]),
+        }
+        for i in range(30)
+    ]
+    fig_many = fu.plot_avalanche_progression_plotly(
+        many, n=40, zoom=True, show=False,
+    )
+    self.assertEqual(len(fig_many.data), 32)
+    self.assertEqual(len(fig_many.frames), 30)
+    self.assertGreaterEqual(len(fig_many.layout.annotations), 2)
+    self.assertIn('(first)', fig_many.frames[0].layout.title.text)
+    self.assertLess(fig_many.layout.xaxis.range[1] - fig_many.layout.xaxis.range[0], 40.0)
+
+    # Single-event edge case and empty input validation.
+    fig_one = fu.plot_avalanche_progression_plotly(events[:1], n=20, show=False)
+    self.assertEqual(len(fig_one.frames), 1)
+    self.assertGreaterEqual(fig_one.data[1].marker.cmax, 1)
+    self.assertEqual(list(fig_one.frames[0].layout.updatemenus[0].buttons[0].args[0]), ['0'])
+    self.assertEqual(list(fig_one.frames[0].layout.updatemenus[0].buttons[1].args[0]), ['0'])
+    with self.assertRaises(ValueError):
+      fu.plot_avalanche_progression_plotly([], n=20, show=False)
+
+  def test_aftershock_mainshock_border_metrics_and_plot(self):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from ofc.utils import figure_utils as fu
+    from ofc.utils import statistics_utils as su
+
+    # Mainshock: 5x5 solid square at x, y in [3..7] on n=20 with large t_main
+    # (so t - t_main loses precision for tiny dt ~ 1e-14).
+    xs, ys = np.meshgrid(np.arange(3, 8), np.arange(3, 8), indexing='ij')
+    sq = np.column_stack([xs.ravel(), ys.ravel()])
+    t_main = 1e4
+    mainshock = {
+        'dt': 1e-2, 't': t_main, 'avalanche_size': len(sq), 'm_w': 2.5,
+        'initiator_x': 5, 'initiator_y': 5, 'failed_ij': sq,
+    }
+    after = [
+        # Strictly inside center (5, 5) -> d_signed = -2.0, all inside -> f_out = 0.0
+        {
+            'dt': 1e-14, 't': t_main + 1e-14, 'avalanche_size': 2, 'm_w': 0.2,
+            'initiator_x': 5, 'initiator_y': 5,
+            'failed_ij': np.array([[5, 5], [5, 6], [5, 5]]),  # duplicate deduplicated
+        },
+        # On mainshock boundary (3, 5) -> d_signed = 0.0, straddles border -> f_out = 0.5
+        {
+            'dt': 2e-14, 't': t_main + 3e-14, 'avalanche_size': 2, 'm_w': 0.3,
+            'initiator_x': 3, 'initiator_y': 5,
+            'failed_ij': np.array([[3, 5], [2, 5]]),
+        },
+        # Outside at (1, 5) -> d_signed = +2.0 (measured vs mainshock, NOT prev aftershock!),
+        # all outside -> f_out = 1.0
+        {
+            'dt': 5e-6, 't': t_main + 5e-6, 'avalanche_size': 2, 'm_w': 0.4,
+            'initiator_x': 1, 'initiator_y': 5,
+            'failed_ij': np.array([[1, 5], [0, 5]]),
+        },
+    ]
+
+    m = su.aftershock_mainshock_border_metrics(mainshock, pd.DataFrame(after), n=20)
+    np.testing.assert_allclose(m['elapsed_time'], [1e-14, 3e-14, 5e-6 + 3e-14], rtol=1e-12)
+    np.testing.assert_allclose(m['signed_epicenter_distance'], [-2.0, 0.0, 2.0])
+    np.testing.assert_allclose(m['outside_fraction'], [0.0, 0.5, 1.0])
+    np.testing.assert_array_equal(m['event_offset'], [1, 2, 3])
+
+    # Non-contiguous / filtered aftershocks fall back to t - t_main instead of cumsum(dt).
+    filtered = [
+        {'dt': 1e-6, 't': t_main + 10.0, 'initiator_x': 1, 'initiator_y': 5, 'failed_ij': np.array([[1, 5]])},
+        {'dt': 1e-6, 't': t_main + 25.0, 'initiator_x': 5, 'initiator_y': 5, 'failed_ij': np.array([[5, 5]])},
+    ]
+    mf = su.aftershock_mainshock_border_metrics(mainshock, filtered, n=20)
+    np.testing.assert_allclose(mf['elapsed_time'], [10.0, 25.0])
+    np.testing.assert_allclose(mf['signed_epicenter_distance'], [2.0, -2.0])
+    np.testing.assert_allclose(mf['outside_fraction'], [1.0, 0.0])
+
+    # Empty aftershocks returns empty arrays; plotting raises ValueError.
+    me = su.aftershock_mainshock_border_metrics(mainshock, [], n=20)
+    self.assertEqual(me['elapsed_time'].size, 0)
+    with self.assertRaises(ValueError):
+      fu.plot_aftershock_mainshock_border_evolution(mainshock, [], n=20, show=False)
+
+    # Plotting creates 3 stacked subplots + 2 colorbars with log x-axis
+    # and a secondary top x-axis in unscaled catalog time when omega0 is given.
+    fig = fu.plot_aftershock_mainshock_border_evolution(
+        mainshock, after, n=20, omega0=1e13, theta=2.76e-5, d=4e-5,
+        log_time=True, show=False,
+    )
+    try:
+      panel_axes = [ax for ax in fig.axes if ax.get_label() != '<colorbar>']
+      cbar_axes = [ax for ax in fig.axes if ax.get_label() == '<colorbar>']
+      self.assertEqual(len(panel_axes), 3)
+      self.assertEqual(len(cbar_axes), 2)
+      self.assertEqual(panel_axes[2].get_xscale(), 'log')
+      self.assertEqual(len(panel_axes[0].child_axes), 1)
+      ax_top = panel_axes[0].child_axes[0]
+      self.assertEqual(ax_top.get_xscale(), 'log')
+      self.assertIn('t - t_{\\mathrm{main}}', ax_top.get_xlabel())
+      fig.canvas.draw()
+      np.testing.assert_allclose(
+          np.asarray(ax_top.get_xlim()) / np.asarray(panel_axes[0].get_xlim()),
+          [1e-13, 1e-13],
+          rtol=1e-10,
+      )
+      # Panel 3 encodes outside_fraction in marker color and shares Panel 1 y-limits.
+      p3_colors = panel_axes[2].collections[0].get_array()
+      np.testing.assert_allclose(np.sort(p3_colors), [0.0, 0.5, 1.0])
+      self.assertEqual(panel_axes[2].get_ylim(), panel_axes[0].get_ylim())
+    finally:
+      plt.close(fig)
+
+    # Linear time option works too (without omega0, no duplicate secondary axis).
+    fig_lin = fu.plot_aftershock_mainshock_border_evolution(
+        mainshock, after, n=20, log_time=False, size_by_area=False,
+        rolling_window=None, show=False,
+    )
+    try:
+      panel_axes = [ax for ax in fig_lin.axes if ax.get_label() != '<colorbar>']
+      self.assertEqual(len(panel_axes), 3)
+      self.assertEqual(panel_axes[2].get_xscale(), 'linear')
+      self.assertEqual(len(panel_axes[0].child_axes), 0)
+    finally:
+      plt.close(fig_lin)
+
+    # Linear time with omega0 creates a functional linear secondary top x-axis.
+    fig_lin_w = fu.plot_aftershock_mainshock_border_evolution(
+        mainshock, after, n=20, omega0=1e13, log_time=False, show=False,
+    )
+    try:
+      panel_axes = [ax for ax in fig_lin_w.axes if ax.get_label() != '<colorbar>']
+      self.assertEqual(len(panel_axes[0].child_axes), 1)
+      ax_top_lin = panel_axes[0].child_axes[0]
+      self.assertNotEqual(ax_top_lin.get_xscale(), 'log')
+      fig_lin_w.canvas.draw()
+      np.testing.assert_allclose(
+          np.asarray(ax_top_lin.get_xlim()) / np.asarray(panel_axes[0].get_xlim()),
+          [1e-13, 1e-13],
+          rtol=1e-10,
+      )
+    finally:
+      plt.close(fig_lin_w)
+
+  def test_capture_step_stress_frames_and_plotly_diffs(self):
+    import tempfile
+    from pathlib import Path
+    import ofc.utils.figure_utils as fu
+
+    # Two identical ThermalOFCGrid instances: compare _update_step vs capture_step_stress_frames.
+    kw = dict(
+        theta=1e-3, omega0=1e8, loading_rate=1e-3,
+        anneal_thresholds=True, delta_th=0.1,
+        f_s=1.0, increment=1e-3, alpha=0.245,
+        n=16, m=16, periodic=True, seed=11, store_every=0, store_failed_ij=True,
+    )
+    g_ref = grid.ThermalOFCGrid(**kw)
+    g_cap = grid.ThermalOFCGrid(**kw)
+    for _ in range(40):
+      g_ref._update_step()
+      g_cap._update_step()
+
+    # Advance until a multi-wave event occurs, checking bit-identity on the captured step.
+    captured = None
+    for _ in range(80):
+      st = g_ref.export_resume_state()
+      obs_ref = g_ref._update_step()
+      if obs_ref['number_of_iterations'] >= 2:
+        g_cap.load_resume_state(st)
+        captured = g_cap.capture_step_stress_frames(pad=3, include_next_after=True)
+        break
+      g_cap._update_step()
+
+    self.assertIsNotNone(captured)
+    np.testing.assert_array_equal(g_cap.grid, g_ref.grid)
+    np.testing.assert_array_equal(g_cap.threshold, g_ref.threshold)
+    self.assertAlmostEqual(g_cap.time, g_ref.time, places=14)
+    self.assertEqual(
+        captured['observables']['avalanche_size'], obs_ref['avalanche_size']
+    )
+    self.assertEqual(
+        captured['observables']['number_of_iterations'],
+        obs_ref['number_of_iterations'],
+    )
+    self.assertEqual(
+        captured['observables']['number_of_releases'],
+        obs_ref['number_of_releases'],
+    )
+    # Next step after capture must remain bit-identical (peek did not corrupt RNG/state).
+    obs_next_ref = g_ref._update_step()
+    obs_next_cap = g_cap._update_step()
+    self.assertEqual(obs_next_cap['avalanche_size'], obs_next_ref['avalanche_size'])
+    self.assertEqual(obs_next_cap['initiator_x'], obs_next_ref['initiator_x'])
+    self.assertEqual(obs_next_cap['initiator_y'], obs_next_ref['initiator_y'])
+
+    n_waves = obs_ref['number_of_iterations']
+    sf = captured['stress_frames']
+    self.assertEqual(sf.shape[0], n_waves + 2)  # Before + Waves 1..W + After
+    self.assertEqual(captured['frame_labels'][0], 'Before')
+    self.assertIn('After', captured['frame_labels'][-1])
+
+    # Round-trip save/load and Plotly figures for both 'prev' and 'first' modes.
+    with tempfile.TemporaryDirectory() as td:
+      npz_path = Path(td) / 'frames.npz'
+      fu.save_avalanche_stress_frames(npz_path, captured)
+      loaded = fu.load_avalanche_stress_frames(npz_path)
+      np.testing.assert_allclose(loaded['stress_frames'], sf, atol=1e-6)
+      self.assertEqual(loaded['frame_labels'], captured['frame_labels'])
+
+      html_prev = Path(td) / 'prev.html'
+      html_first = Path(td) / 'first.html'
+      fig_prev = fu.plot_avalanche_stress_diff_plotly(
+          loaded, mode='prev', show=False, save_html=html_prev, include_plotlyjs='cdn'
+      )
+      fig_first = fu.plot_avalanche_stress_diff_plotly(
+          loaded, mode='first', show=False, save_html=html_first, include_plotlyjs='cdn'
+      )
+      self.assertEqual(len(fig_prev.frames), sf.shape[0])
+      self.assertEqual(len(fig_first.frames), sf.shape[0])
+      self.assertEqual(len(fig_prev.layout.sliders[0].steps), sf.shape[0])
+      self.assertEqual(len(fig_first.layout.sliders[0].steps), sf.shape[0])
+      # Frame 0 is all zeros in both modes; frame k matches exact diff formulas.
+      np.testing.assert_allclose(np.asarray(fig_prev.frames[0].data[0].z), 0.0, atol=1e-4)
+      np.testing.assert_allclose(np.asarray(fig_first.frames[0].data[0].z), 0.0, atol=1e-4)
+      k_mid = min(2, sf.shape[0] - 1)
+      np.testing.assert_allclose(
+          np.asarray(fig_prev.frames[k_mid].data[0].z),
+          loaded['stress_frames'][k_mid] - loaded['stress_frames'][k_mid - 1],
+          atol=2e-4,
+      )
+      np.testing.assert_allclose(
+          np.asarray(fig_first.frames[k_mid].data[0].z),
+          loaded['stress_frames'][k_mid] - loaded['stress_frames'][0],
+          atol=2e-4,
+      )
+      self.assertTrue(html_prev.is_file() and html_prev.stat().st_size > 1000)
+      self.assertTrue(html_first.is_file() and html_first.stat().st_size > 1000)
+
+    with self.assertRaises(ValueError):
+      fu.plot_avalanche_stress_diff_plotly(captured, mode='invalid', show=False)
+
+  def test_plot_shock_snapshot_gap_pdf(self):
+    import matplotlib.pyplot as plt
+    import ofc.utils.figure_utils as fu
+
+    rng = np.random.default_rng(7)
+    n = 20
+    bg = rng.uniform(0.001, 1.0, size=(n, n))
+    ag = bg.copy()
+    fij = np.argwhere(np.arange(n)[:, None] < 5)
+    ag[fij[:, 0], fij[:, 1]] = rng.uniform(0.0, 1.0, size=fij.shape[0])
+    ev = {
+        'before': {'gaps': bg},
+        'after': {'gaps': ag},
+        'failed_ij': fij,
+        'avalanche_size': int(fij.shape[0]),
+        'm_w': 2.5,
+    }
+    for xlim in (None, (0.0, 2e-3)):
+      fig = fu.plot_shock_snapshot_gap_pdf(
+          ev, n=n, theta=2.76e-5, d=4e-5, omega0=1e13, loading_rate=1.6e-4,
+          xlim=xlim, bins=25, show=False,
+      )
+      try:
+        self.assertEqual(len(fig.axes), 2)
+        self.assertEqual(fig.axes[0].get_title(), 'Before avalanche')
+        self.assertEqual(fig.axes[1].get_title(), 'After avalanche')
+        # 3 curves (all, outside, inside) + optional x1/theory lines
+        self.assertGreaterEqual(len(fig.axes[0].lines), 3)
+        self.assertGreaterEqual(len(fig.axes[1].lines), 3)
+        fig.canvas.draw()
+      finally:
+        plt.close(fig)
+
+
 if __name__ == '__main__':
   unittest.main()
