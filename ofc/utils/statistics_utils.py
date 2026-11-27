@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
 # Yang et al. (2004) first-return defaults (shared by thermal / helm notebooks).
@@ -133,9 +135,13 @@ def wrapped_offsets(coords, origin, n):
 
 def rupture_boundary_sites(failed_ij, n):
   """Sites in ``failed_ij`` with at least one periodic 4-neighbor outside."""
-  fij = np.asarray(failed_ij, dtype=int)
-  if fij.size == 0:
+  if failed_ij is None:
     return np.zeros((0, 2), dtype=int)
+  fij = np.asarray(failed_ij, dtype=int)
+  if fij.size == 0 or fij.ndim != 2:
+    return np.zeros((0, 2), dtype=int)
+  n = int(n)
+  fij = fij % n
   mask = np.zeros((n, n), dtype=bool)
   mask[fij[:, 0], fij[:, 1]] = True
   x = fij[:, 0]
@@ -147,6 +153,142 @@ def rupture_boundary_sites(failed_ij, n):
       | ~mask[x, (y + 1) % n]
   )
   return fij[is_boundary]
+
+
+def min_distance_to_rupture_boundary(ix, iy, failed_ij, n):
+  """Shortest periodic Euclidean distance from ``(ix, iy)`` to rupture boundary.
+
+  Boundary sites are those in ``failed_ij`` with at least one periodic
+  4-neighbor outside the rupture (see ``rupture_boundary_sites``). Returns
+  ``np.nan`` if ``failed_ij`` or its boundary is empty.
+  """
+  n = int(n)
+  boundary = rupture_boundary_sites(failed_ij, n)
+  if boundary.shape[0] == 0:
+    return float('nan')
+  dx = wrapped_offsets(boundary[:, 0], int(ix) % n, n).astype(float)
+  dy = wrapped_offsets(boundary[:, 1], int(iy) % n, n).astype(float)
+  return float(np.hypot(dx, dy).min())
+
+
+def aftershock_mainshock_border_metrics(mainshock, aftershocks, n):
+  """Per-aftershock border distance and outside-rupture fraction vs a mainshock.
+
+  All spatial quantities are measured relative to the selected ``mainshock``
+  rupture ``M`` (not the immediately preceding aftershock):
+
+  - ``signed_epicenter_distance``: shortest periodic Euclidean distance from
+    each aftershock's epicenter to ``rupture_boundary_sites(M, n)``, signed
+    **negative** inside ``M``, ``0`` on its boundary, and **positive** outside
+    ``M``.
+  - ``outside_fraction``: fraction of each aftershock's unique failed sites
+    lying outside ``M`` (``|S_k \\ M| / |S_k|`` in ``[0, 1]``).
+  - ``elapsed_time``: time elapsed since ``mainshock`` (uses ``cumsum(dt)``
+    when ``aftershocks`` is contiguous to preserve precision for tiny lags
+    ``dt ≪ ulp(t_main)``, and falls back to ``t - t_main`` for filtered /
+    non-contiguous subsets).
+  """
+  if hasattr(aftershocks, 'iterrows'):
+    after_list = [row for _, row in aftershocks.iterrows()]
+  else:
+    after_list = list(aftershocks)
+  n_after = len(after_list)
+  n = int(n)
+  if n_after == 0:
+    return {
+        'event_offset': np.zeros(0, dtype=int),
+        'elapsed_time': np.zeros(0, dtype=float),
+        'signed_epicenter_distance': np.zeros(0, dtype=float),
+        'outside_fraction': np.zeros(0, dtype=float),
+        'avalanche_size': np.zeros(0, dtype=int),
+        'm_w': np.zeros(0, dtype=float),
+    }
+
+  raw_main = mainshock['failed_ij'] if 'failed_ij' in mainshock else None
+  main_mask = np.zeros((n, n), dtype=bool)
+  if raw_main is not None:
+    main_fij = np.asarray(raw_main, dtype=int)
+    if main_fij.ndim == 2 and main_fij.size > 0:
+      main_fij = main_fij % n
+      main_mask[main_fij[:, 0], main_fij[:, 1]] = True
+    else:
+      main_fij = np.zeros((0, 2), dtype=int)
+  else:
+    main_fij = np.zeros((0, 2), dtype=int)
+
+  boundary = rupture_boundary_sites(main_fij, n)
+  has_boundary = boundary.shape[0] > 0
+  if has_boundary:
+    bx = boundary[:, 0]
+    by = boundary[:, 1]
+
+  # Precision-safe elapsed time since mainshock.
+  has_all_dt = all(('dt' in ev) and np.isfinite(float(ev['dt'])) for ev in after_list)
+  has_main_t = ('t' in mainshock) and np.isfinite(float(mainshock['t']))
+  has_all_t = has_main_t and all(
+      ('t' in ev) and np.isfinite(float(ev['t'])) for ev in after_list
+  )
+  if has_all_dt and has_all_t:
+    dt_arr = np.array([float(ev['dt']) for ev in after_list], dtype=float)
+    t_cum = np.cumsum(dt_arr)
+    t_main = float(mainshock['t'])
+    t_arr = np.array([float(ev['t']) for ev in after_list], dtype=float)
+    t_diff = t_arr - t_main
+    tol = np.maximum(1e-10 * np.maximum(np.abs(t_arr), 1.0), 1e-5 * np.abs(t_cum))
+    elapsed = t_cum if bool(np.all(np.abs(t_diff - t_cum) <= tol)) else t_diff
+  elif has_all_dt:
+    elapsed = np.cumsum(np.array([float(ev['dt']) for ev in after_list], dtype=float))
+  elif has_all_t:
+    t_main = float(mainshock['t'])
+    elapsed = np.array([float(ev['t']) - t_main for ev in after_list], dtype=float)
+  else:
+    elapsed = np.full(n_after, np.nan, dtype=float)
+
+  signed_dist = np.full(n_after, np.nan, dtype=float)
+  outside_frac = np.full(n_after, np.nan, dtype=float)
+  areas = np.zeros(n_after, dtype=int)
+  mags = np.full(n_after, np.nan, dtype=float)
+
+  for k, ev in enumerate(after_list):
+    ix = int(ev['initiator_x']) % n
+    iy = int(ev['initiator_y']) % n
+    if has_boundary:
+      dx = wrapped_offsets(bx, ix, n).astype(float)
+      dy = wrapped_offsets(by, iy, n).astype(float)
+      d = float(np.hypot(dx, dy).min())
+      if d == 0.0:
+        signed_dist[k] = 0.0
+      elif main_mask[ix, iy]:
+        signed_dist[k] = -d
+      else:
+        signed_dist[k] = d
+
+    raw_fij = ev['failed_ij'] if 'failed_ij' in ev else None
+    if raw_fij is not None:
+      fij = np.asarray(raw_fij, dtype=int)
+      if fij.ndim == 2 and fij.size > 0:
+        fij = fij % n
+        flat = np.unique(fij[:, 0] * n + fij[:, 1])
+        ux = flat // n
+        uy = flat % n
+        outside_frac[k] = float(np.mean(~main_mask[ux, uy]))
+        areas[k] = int(ev['avalanche_size']) if 'avalanche_size' in ev else int(flat.size)
+      elif 'avalanche_size' in ev:
+        areas[k] = int(ev['avalanche_size'])
+    elif 'avalanche_size' in ev:
+      areas[k] = int(ev['avalanche_size'])
+
+    if 'm_w' in ev and np.isfinite(float(ev['m_w'])):
+      mags[k] = float(ev['m_w'])
+
+  return {
+      'event_offset': np.arange(1, n_after + 1, dtype=int),
+      'elapsed_time': elapsed,
+      'signed_epicenter_distance': signed_dist,
+      'outside_fraction': outside_frac,
+      'avalanche_size': areas,
+      'm_w': mags,
+  }
 
 
 def edge_radii_by_azimuth(failed_ij, ix, iy, n, dphi_deg=5.0):
@@ -217,25 +359,306 @@ def rupture_radial_correlation(
   return radii, c_r
 
 
-def aftershock_radial_correlation(
-    after_x, after_y, ix, iy, n, r_max, dr=2.0, dphi_deg=5.0,
-):
-  """Angular-averaged epicenter occupation, same ``C(r)`` as the rupture.
+def rupture_center_of_mass(failed_ij, n):
+  """Periodic center of mass ``(cx, cy)`` of ``failed_ij`` on an ``n×n`` torus.
 
-  Builds a lattice mask of aftershock epicenters and returns
-
-  ``C(r) = ⟨ 1_{epicenter}(r, φ) ⟩_φ``
-
-  via ``rupture_radial_correlation`` (no ``2π r`` ring jacobian). Values lie
-  in ``[0, 1]``.
+  Uses the circular mean on each axis to locate the cluster across periodic
+  boundaries, unwraps all sites via minimum-image offsets around that
+  reference, and returns the exact Euclidean centroid modulo ``n``.
   """
-  after_x = np.asarray(after_x, dtype=int).ravel()
-  after_y = np.asarray(after_y, dtype=int).ravel()
-  if after_x.size == 0:
+  fij = np.asarray(failed_ij, dtype=float)
+  if fij.size == 0:
+    return np.nan, np.nan
+  n_f = float(n)
+  half = 0.5 * n_f
+  coords = []
+  for axis in (0, 1):
+    u = fij[:, axis] % n_f
+    theta = (2.0 * np.pi / n_f) * u
+    u0 = (
+        np.arctan2(np.sin(theta).mean(), np.cos(theta).mean())
+        * n_f
+        / (2.0 * np.pi)
+    ) % n_f
+    du = (u - u0 + half) % n_f - half
+    coords.append(float((u0 + du.mean()) % n_f))
+  return coords[0], coords[1]
+
+
+def aftershock_radial_correlation(
+    after_x,
+    after_y,
+    cx,
+    cy,
+    n,
+    r_max=None,
+    dr=2.0,
+    n_phi=None,
+    dphi_deg=5.0,
+    dphi_rad=None,
+    normalize='total',
+):
+  """Cumulative azimuthal-slice aftershock profile ``C(r)`` from ``(cx, cy)``.
+
+  Origin ``(cx, cy)`` is typically the periodic center of mass of the mainshock
+  rupture (see ``rupture_center_of_mass``). For ``N_φ = n_phi`` azimuthal
+  slices centered at ``φ_k = -π + (k + 1/2) (2π / N_φ)`` with width ``Δφ``,
+  each slice ``[φ_k - Δφ/2, φ_k + Δφ/2)`` counts aftershocks within radius
+  ``r`` (minimum-image polar coordinates ``(ρ_j, φ_j)`` on the ``n×n`` torus):
+
+  ``q(≤ r, φ_k) = Σ_j 1[ρ_j ≤ r ∧ wrap(φ_j - φ_k) ∈ [-Δφ/2, Δφ/2)]``
+
+  Averaging over the ``N_φ`` slices gives ``⟨q(≤ r, φ_k)⟩_φ``. Normalization:
+
+  - ``'total'`` (default): ``⟨q(≤ r, φ_k)⟩_φ / (n_after · Δφ_eff / (2π))``,
+    which lies in ``[0, 1]`` and equals ``(1 / n_after) Σ_k q(≤ r, φ_k)``
+    when the slices partition ``[-π, π)`` (``N_φ Δφ = 2π``).
+  - ``'slice'``: ``⟨q(≤ r, φ_k)⟩_φ / n_after`` (mean fraction per slice).
+  - ``'none'``: ``⟨q(≤ r, φ_k)⟩_φ`` (raw mean count per slice).
+  """
+  ax = np.asarray(after_x, dtype=float).ravel()
+  ay = np.asarray(after_y, dtype=float).ravel()
+  n_after = ax.size
+  if n_after == 0 or not (np.isfinite(cx) and np.isfinite(cy)):
     return np.array([]), np.array([])
-  failed_ij = np.column_stack([after_x, after_y])
-  return rupture_radial_correlation(
-      failed_ij, ix, iy, n, r_max=r_max, dr=dr, dphi_deg=dphi_deg,
+
+  dr = float(dr)
+  if not np.isfinite(dr) or dr <= 0:
+    raise ValueError(f'dr must be positive, got {dr}')
+
+  if dphi_rad is not None:
+    dphi = float(dphi_rad)
+  elif dphi_deg is not None:
+    dphi = float(np.deg2rad(float(dphi_deg)))
+  elif n_phi is not None:
+    dphi = 2.0 * np.pi / float(int(n_phi))
+  else:
+    dphi = float(np.deg2rad(5.0))
+  if not np.isfinite(dphi) or dphi <= 0:
+    raise ValueError(f'dphi must be positive, got {dphi}')
+
+  if n_phi is None:
+    n_phi = max(int(round(2.0 * np.pi / dphi)), 1)
+  else:
+    n_phi = int(n_phi)
+    if n_phi <= 0:
+      raise ValueError(f'n_phi must be positive, got {n_phi}')
+
+  n_f = float(n)
+  half = 0.5 * n_f
+  dx = (ax - float(cx) + half) % n_f - half
+  dy = (ay - float(cy) + half) % n_f - half
+  rho = np.hypot(dx, dy)
+  phi = np.arctan2(dy, dx)
+
+  if r_max is None:
+    r_max = float(rho.max())
+  r_max = float(r_max)
+  if not np.isfinite(r_max) or r_max < 0:
+    return np.array([]), np.array([])
+
+  n_steps = int(np.ceil(r_max / dr))
+  if n_steps * dr < r_max:
+    n_steps += 1
+  radii = np.arange(n_steps + 1, dtype=float) * dr
+
+  exact_tiling = np.isclose(
+      dphi, 2.0 * np.pi / n_phi, rtol=1e-12, atol=1e-15
+  )
+  if exact_tiling:
+    bin_idx = (
+        np.floor((phi + np.pi) * n_phi / (2.0 * np.pi)).astype(int) % n_phi
+    )
+    in_slice = np.zeros((n_after, n_phi), dtype=float)
+    in_slice[np.arange(n_after), bin_idx] = 1.0
+  elif dphi >= 2.0 * np.pi:
+    in_slice = np.ones((n_after, n_phi), dtype=float)
+  else:
+    phi_centers = -np.pi + (np.arange(n_phi) + 0.5) * (2.0 * np.pi / n_phi)
+    d_ang = (
+        (phi[:, None] - phi_centers[None, :] + np.pi) % (2.0 * np.pi) - np.pi
+    )
+    half_dphi = 0.5 * dphi
+    in_slice = ((d_ang >= -half_dphi) & (d_ang < half_dphi)).astype(float)
+
+  r_idx = np.searchsorted(radii, rho, side='left')
+  diff = np.zeros((radii.size, n_phi), dtype=float)
+  keep = r_idx < radii.size
+  if np.any(keep):
+    np.add.at(diff, r_idx[keep], in_slice[keep])
+  q_cum = np.cumsum(diff, axis=0)
+  q_mean = q_cum.mean(axis=1)
+
+  if normalize == 'total':
+    dphi_eff = min(dphi, 2.0 * np.pi)
+    c_r = q_mean / (n_after * (dphi_eff / (2.0 * np.pi)))
+  elif normalize == 'slice':
+    c_r = q_mean / float(n_after)
+  elif normalize == 'none':
+    c_r = q_mean
+  else:
+    raise ValueError(
+        f"normalize must be 'total', 'slice', or 'none', got {normalize!r}"
+    )
+  return radii, c_r
+
+
+@lru_cache(maxsize=64)
+def _discrete_torus_ring_bins(n, n_bins, dr):
+  """Exact integer squared-radius thresholds and lattice-vector counts per ring.
+
+  Returns ``(t_strict, ring_counts, centers)`` for radial shells
+  ``[m*dr, (m+1)*dr)`` (excluding ``(0, 0)`` from bin 0) on an ``n×n`` torus.
+  """
+  n = int(n)
+  n_bins = int(n_bins)
+  dr = float(dr)
+  edges = np.arange(n_bins + 1, dtype=float) * dr
+  t_strict = np.empty(n_bins + 1, dtype=np.int64)
+  for m, r in enumerate(edges):
+    if r <= 0.0:
+      t_strict[m] = 0
+      continue
+    r2 = float(r) * float(r)
+    t = int(np.ceil(r2))
+    while t < r2:
+      t += 1
+    while t > 0 and (t - 1) >= r2:
+      t -= 1
+    t_strict[m] = t
+
+  half = n // 2
+  dxs = np.arange(-half, n - half, dtype=np.int64)
+  dx2 = dxs * dxs
+  y_min = -half
+  y_max = n - 1 - half
+  cum = np.zeros(n_bins + 1, dtype=np.int64)
+  for m, t in enumerate(t_strict):
+    max_sq = int(t) - 1
+    if max_sq < 0:
+      cum[m] = 0
+      continue
+    rem = max_sq - dx2
+    ok = rem >= 0
+    if not np.any(ok):
+      cum[m] = 0
+      continue
+    rem_ok = rem[ok]
+    max_y = np.floor(np.sqrt(rem_ok.astype(float))).astype(np.int64)
+    while True:
+      up = (max_y + 1) * (max_y + 1) <= rem_ok
+      if not np.any(up):
+        break
+      max_y[up] += 1
+    while True:
+      dn = max_y * max_y > rem_ok
+      if not np.any(dn):
+        break
+      max_y[dn] -= 1
+    lo = np.maximum(-max_y, y_min)
+    hi = np.minimum(max_y, y_max)
+    cum[m] = int(np.sum(np.maximum(hi - lo + 1, 0)))
+
+  ring_counts = np.diff(cum)
+  if n_bins > 0 and t_strict[0] <= 0 < t_strict[1]:
+    ring_counts[0] -= 1  # exclude (0, 0) self-vector
+  centers = 0.5 * (edges[:-1] + edges[1:])
+  return t_strict, ring_counts, centers
+
+
+def aftershock_connected_radial_correlation(
+    after_x,
+    after_y,
+    n,
+    cx=None,
+    cy=None,
+    r_max=None,
+    dr=10.0,
+    include_zero=False,
+    normalize='none',
+):
+  """Connected 2D radial correlation ``C(r)`` of the aftershock epicenter field.
+
+  Defines the discrete 2D aftershock field ``s(x) = Σ_j δ_{x, x'_j}`` on the
+  ``n×n`` periodic lattice in CoM-centered coordinates
+  ``x'_j = wrap_n(x_j - x_cm)`` (when ``(cx, cy)`` is provided) and computes
+  the exact discrete-lattice connected two-point correlation function:
+
+  ``C(r) = ⟨s(x) s(x + r)⟩_{x, |r| ∈ [r_m, r_{m+1})} - ⟨s⟩²``
+
+  with ``⟨s⟩ = n_after / n²``. On the full periodic torus, averaging over all
+  reference sites ``x`` is translation-invariant and depends only on pairwise
+  minimum-image displacements ``x'_j - x'_i``.
+
+  Args:
+    after_x, after_y: Aftershock epicenter integer lattice coordinates.
+    n: Periodic lattice side length.
+    cx, cy: Optional CoM origin (kept for API clarity; periodic pair
+      displacements are invariant to origin shifts).
+    r_max: Maximum radial separation (defaults to ``n / 2``).
+    dr: Radial shell width in lattice units (must be > 0).
+    include_zero: If True, prepend ``r = 0`` with ``C(0) = ⟨s²⟩ - ⟨s⟩²``.
+    normalize:
+      - ``'none'`` (default): raw ``⟨s(0) s(r)⟩ - ⟨s⟩²``.
+      - ``'var'``: divided by ``C(0) = Var(s)`` (Pearson correlation).
+      - ``'pair'``: divided by ``⟨s⟩²`` (excess pair correlation ``g(r) - 1``).
+  """
+  del cx, cy  # pairwise periodic displacements are exact integers on the torus
+  n = int(n)
+  ax = np.asarray(after_x, dtype=np.int64).ravel() % n
+  ay = np.asarray(after_y, dtype=np.int64).ravel() % n
+  n_after = ax.size
+  if n_after == 0:
+    return np.array([]), np.array([])
+
+  dr = float(dr)
+  if not np.isfinite(dr) or dr <= 0:
+    raise ValueError(f'dr must be positive, got {dr}')
+  if r_max is None:
+    r_max = 0.5 * float(n)
+  r_max = float(r_max)
+  if not np.isfinite(r_max) or r_max <= 0:
+    return np.array([]), np.array([])
+
+  n_bins = max(int(np.ceil(r_max / dr)), 1)
+  t_strict, ring_counts, centers = _discrete_torus_ring_bins(n, n_bins, dr)
+
+  half = n // 2
+  ddx = (ax[:, None] - ax[None, :] + half) % n - half
+  ddy = (ay[:, None] - ay[None, :] + half) % n - half
+  dist_sq = ddx * ddx + ddy * ddy
+
+  pos = dist_sq > 0
+  idx = np.searchsorted(t_strict, dist_sq[pos], side='right') - 1
+  keep = (idx >= 0) & (idx < n_bins)
+  pair_counts = np.bincount(idx[keep], minlength=n_bins).astype(float)
+
+  area = float(n * n)
+  s_bar = float(n_after) / area
+  s_bar2 = s_bar * s_bar
+  valid = ring_counts > 0
+  r_out = centers[valid]
+  c_out = pair_counts[valid] / (area * ring_counts[valid]) - s_bar2
+
+  zero_pairs = int(np.sum(~pos))
+  c0 = float(zero_pairs) / area - s_bar2
+
+  if include_zero:
+    r_out = np.concatenate(([0.0], r_out))
+    c_out = np.concatenate(([c0], c_out))
+
+  if normalize == 'none':
+    return r_out, c_out
+  if normalize == 'var':
+    if c0 <= 0:
+      return r_out, np.zeros_like(c_out)
+    return r_out, c_out / c0
+  if normalize == 'pair':
+    if s_bar2 <= 0:
+      return r_out, np.zeros_like(c_out)
+    return r_out, c_out / s_bar2
+  raise ValueError(
+      f"normalize must be 'none', 'var', or 'pair', got {normalize!r}"
   )
 
 
