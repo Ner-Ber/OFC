@@ -136,6 +136,49 @@ def test_16_thermal_athermal_race():
   assert obs['dt'] < 0.1 * t_ath
 
 
+def test_10_thermal_translation_symmetry_statistical():
+  """Ensemble translation symmetry under thermal dynamics (KS on M0, rates).
+
+  A single shared RNG stream is *not* translation-invariant (site selection
+  walks a CDF in index order). Compare independent rolled vs unrolled seeds.
+  """
+  d = 0.08
+  kv = kv_from_d(d)
+  shift = (1, 2)
+  n_seeds = 25
+  events_per = 120
+
+  def collect(roll):
+    m0_all = []
+    rates = []
+    for seed in range(n_seeds):
+      g = make_thermal(
+          n=8, d=d, theta=0.05, omega0=200.0, loading_rate=kv,
+          seed=seed, anneal_thresholds=False, instrument=False,
+      )
+      fixed_thresholds(g, 1.0)
+      stress = np.random.default_rng(seed + 1000).uniform(0.1, 0.8, (8, 8))
+      if roll:
+        stress = np.roll(np.roll(stress, shift[0], 0), shift[1], 1)
+      g.grid = g.to_device(stress)
+      g.rng = np.random.default_rng(seed + 5000)
+      m0 = []
+      t_end = 0.0
+      for _ in range(events_per):
+        obs = g._update_step()
+        m0.append(obs['released_stress'])
+        t_end = obs['t']
+      m0_all.append(np.asarray(m0))
+      rates.append(events_per / t_end)
+    return np.concatenate(m0_all), np.asarray(rates)
+
+  m0_a, rates_a = collect(False)
+  m0_b, rates_b = collect(True)
+  assert abs(rates_a.mean() - rates_b.mean()) / max(rates_a.mean(), rates_b.mean()) < 0.1
+  _, p = stats.ks_2samp(m0_a, m0_b)
+  assert p > P_THRESH, f'KS p={p}'
+
+
 def test_17_arrhenius_scaling():
   omega0 = 200.0
   theta = 0.05

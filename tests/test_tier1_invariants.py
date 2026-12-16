@@ -133,6 +133,7 @@ def test_02_global_budget_and_reconstruct(theta, d):
 
 @pytest.mark.parametrize('theta,d', [(0.0, 0.08), (1e-3, 0.08)])
 def test_03_loading_only_between_events(theta, d):
+  """Per-site loading: after drive, every site rose by exactly Δload."""
   loading = kv_from_d(d, 1.0)
   g = make_thermal(
       n=6, d=d, theta=theta, omega0=1e3, loading_rate=loading,
@@ -141,43 +142,64 @@ def test_03_loading_only_between_events(theta, d):
   fixed_thresholds(g, 1.0)
   rng = np.random.default_rng(4)
   g.grid = g.to_device(rng.uniform(0.1, 0.7, size=g.grid.shape))
-  for _ in range(50):
+  for _ in range(40):
     before = g.to_numpy(g.grid).copy()
     th_before = g.to_numpy(g.threshold).copy()
-    # Peek drive without topple by copying.
-    gaps = g.to_numpy(g._gaps())
-    dt_ath, _, _ = g._athermal_dt_and_site()
-    # Full step
-    obs = g._update_step()
-    ev = g.event_log[-1]
-    # Reconstruct post-load from before + uniform load.
-    post_load = before + ev.loading_increment
-    np.testing.assert_allclose(
-        ev.sum_tau_after_load, float(post_load.sum()), rtol=0, atol=1e-10
-    )
-    # Thresholds unchanged by loading.
+    state = g.export_resume_state()
+    # Peek the drive alone (same RNG / clock path as a full step).
+    g.load_resume_state(state)
+    dt = g._drive()
+    after_load = g.to_numpy(g.grid)
+    ev = g._current_event
+    assert ev is not None
+    expected = before + ev.loading_increment
+    np.testing.assert_allclose(after_load, expected, rtol=0, atol=1e-12)
     np.testing.assert_array_equal(th_before, g.to_numpy(g.threshold))
-    assert ev.loading_increment == pytest.approx(
-        g.loading_rate * obs['dt'], abs=1e-12
-    )
+    assert ev.loading_increment == pytest.approx(g.loading_rate * dt, abs=1e-12)
+    # Finish the event so the lattice advances.
+    g._topple()
+    g.time += dt
+    g._instr_end_event()
 
 
 @pytest.mark.parametrize('theta,d', THETA_D_CASES)
 def test_04_release_rule(theta, d):
   g, _ = _run_instrumented(d=d, theta=theta, n_events=150, seed=5)
   conv = g.conventions
-  for ev in g.event_log:
+  for obs, ev in zip(g.observables, g.event_log):
     initiators = [
         r for r in ev.releases
         if r.cause in (CAUSE_THERMAL, CAUSE_ATHERMAL)
     ]
     assert len(initiators) == 1
+    init = initiators[0]
+    # Labels (from 0i): exactly one non-cascade release, in wave 1.
+    non_cascade = [r for r in ev.releases if r.cause != CAUSE_CASCADE]
+    assert len(non_cascade) == 1
+    assert non_cascade[0].wave_index == 1
+    assert init.site == (obs['initiator_x'], obs['initiator_y'])
+    post_load_gap = (
+        float(init.threshold_at_release) - float(init.stress_at_release)
+    )
+    if init.cause == CAUSE_THERMAL:
+      assert post_load_gap > 0
+      assert obs['initiator_type'] == 'thermal'
+    else:
+      assert post_load_gap <= 1e-12
+      assert obs['initiator_type'] == 'athermal'
+      assert ev.loading_increment == pytest.approx(
+          g.loading_rate * obs['dt'], abs=1e-12
+      )
     for r in ev.releases:
       assert r.cause in (CAUSE_THERMAL, CAUSE_ATHERMAL, CAUSE_CASCADE)
       expect = conv.release_amount(
           r.stress_at_release, r.threshold_at_release, r.cause
       )
+      # Measured amount (not a tautological recompute into the log).
       assert r.amount_released == pytest.approx(expect, abs=1e-12)
+      assert r.post_failure_stress == pytest.approx(
+          conv.post_failure_stress, abs=1e-12
+      )
       trig = conv.trigger(r.cause)
       if trig == 'tau_ge_threshold':
         assert r.stress_at_release + 1e-12 >= r.threshold_at_release
@@ -234,9 +256,10 @@ def test_06_reset_and_redistribution_hand_built():
   )
   fixed_thresholds(g, 1.0)
   set_uniform_stress(g, 0.0)
-  g.grid[2, 2] = 1.0
-  g.grid[2, 3] = 1.0
-  g._set_initiator(2, 2, 'athermal', 0.0)
+  a, b = (2, 2), (2, 3)
+  g.grid[a] = 1.0
+  g.grid[b] = 1.0
+  g._set_initiator(*a, 'athermal', 0.0)
   g._instr_begin_event()
   g._instr_after_load(0.0, 0.0)
   g._topple()
@@ -244,6 +267,32 @@ def test_06_reset_and_redistribution_hand_built():
   ev = g.event_log[-1]
   wave1 = [r for r in ev.releases if r.wave_index == 1]
   assert len(wave1) == 2
+  after = g.to_numpy(g.grid)
+  wave_mode = g.conventions.wave_update
+  if wave_mode == 'synchronous':
+    # Both release 1 from a snapshot; each receives α from the other.
+    assert after[a] == pytest.approx(alpha * 1.0, abs=1e-12)
+    assert after[b] == pytest.approx(alpha * 1.0, abs=1e-12)
+    for nx, ny in neighbors4(*a, (5, 5)):
+      if (nx, ny) == b:
+        continue
+      assert after[nx, ny] == pytest.approx(alpha * 1.0, abs=1e-12)
+    for nx, ny in neighbors4(*b, (5, 5)):
+      if (nx, ny) == a:
+        continue
+      assert after[nx, ny] == pytest.approx(alpha * 1.0, abs=1e-12)
+    # A site that is NN to both would get 2α (none for this NN4 pair).
+    dual = set(neighbors4(*a, (5, 5))) & set(neighbors4(*b, (5, 5)))
+    dual.discard(a)
+    dual.discard(b)
+    for site in dual:
+      assert after[site] == pytest.approx(2.0 * alpha, abs=1e-12)
+  elif wave_mode == 'sequential':
+    # Process a then b: b sees α from a, so releases 1+α; a ends at α(1+α).
+    assert after[a] == pytest.approx(alpha * (1.0 + alpha), abs=1e-12)
+    assert after[b] == pytest.approx(0.0, abs=1e-12)
+  else:
+    raise AssertionError(f'unknown wave_update {wave_mode!r}')
 
   # Periodic wrap.
   g = make_thermal(
@@ -306,12 +355,8 @@ def test_07_catalog_bookkeeping(theta, d):
       assert len(ev.threshold_redraws) == len(ev.releases)
 
 
-def test_08_order_independence_synchronous():
-  assert make_thermal(n=4, d=0.08, theta=0.0).conventions.wave_update == (
-      'synchronous'
-  )
-  # Synchronous: final state depends only on the set of failures per wave,
-  # not on iteration order of `where`. Run twice with same IC.
+def test_08_determinism_same_seed():
+  """Same seed → identical catalog (determinism, not wave-order)."""
   def once(seed):
     g = make_thermal(
         n=8, d=0.08, theta=0.0, loading_rate=kv_from_d(0.08),
@@ -327,6 +372,48 @@ def test_08_order_independence_synchronous():
   b, cb = once(11)
   np.testing.assert_array_equal(a, b)
   assert ca == cb
+
+
+def test_08_wave_order_independence_synchronous():
+  """Declared synchronous: permuting sites within a wave leaves state unchanged."""
+  assert make_thermal(n=4, d=0.08, theta=0.0).conventions.wave_update == (
+      'synchronous'
+  )
+  loading = kv_from_d(0.08)
+  base_stress = np.random.default_rng(42).uniform(0.55, 0.98, size=(10, 10))
+
+  def run_with_perm(perm_seed):
+    g = make_thermal(
+        n=10, d=0.08, theta=0.0, loading_rate=loading,
+        seed=0, anneal_thresholds=False, instrument=True,
+    )
+    fixed_thresholds(g, 1.0)
+    g.grid = g.to_device(base_stress.copy())
+    if perm_seed is not None:
+      rng = np.random.default_rng(perm_seed)
+
+      def _perm(indices):
+        idx = np.asarray(indices)
+        order = rng.permutation(idx.shape[0])
+        return idx[order]
+
+      g._wave_order_permutation = _perm
+    g.run(25, display_progress=False)
+    return (
+        g.to_numpy(g.grid),
+        [(o['dt'], o['released_stress'], o['avalanche_size'])
+         for o in g.observables],
+    )
+
+  ref_grid, ref_cat = run_with_perm(None)
+  for seed in (1, 2, 3, 4, 5):
+    grid_i, cat_i = run_with_perm(seed)
+    np.testing.assert_allclose(grid_i, ref_grid, rtol=0, atol=1e-12)
+    assert len(cat_i) == len(ref_cat)
+    for a, b in zip(cat_i, ref_cat):
+      assert a[0] == pytest.approx(b[0], abs=1e-15)
+      assert a[1] == pytest.approx(b[1], abs=1e-12)
+      assert a[2] == b[2]
 
 
 def test_01b_near_conservative_budget_smoke():
@@ -369,6 +456,12 @@ def test_09_conservative_limit_d0():
 
 
 def test_10_translation_symmetry_periodic():
+  """Athermal-only translation symmetry.
+
+  Thermal site selection walks a cumulative weight sum in index order, so a
+  rolled grid consumes the RNG stream differently even with the same seed.
+  A statistical thermal version lives in Tier 2.
+  """
   d = 0.08
   loading = kv_from_d(d)
   shift = (2, 3)
@@ -516,3 +609,92 @@ def test_13_time_nondecreasing():
     pytest.fail(
         f'time pathology: ties={ties}, frac_dt_lt_ulp={frac_tiny:.4f}'
     )
+
+
+def test_mean_stress_recorded_matches_grid_and_reconstruct():
+  """Catalog mean_stress equals true grid mean; reconstruction matches."""
+  d = 0.08
+  loading = kv_from_d(d)
+  g = make_thermal(
+      n=8, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
+      seed=0, anneal_thresholds=False, instrument=True,
+  )
+  g.mean_stress_check_every = 50
+  fixed_thresholds(g, 1.0)
+  g.grid = g.to_device(np.random.default_rng(0).uniform(0.1, 0.7, (8, 8)))
+  g._reset_mean_stress_tracker()
+  mean0 = g.mean0
+  rows = []
+  true_means = []
+  for _ in range(120):
+    obs = g._update_step()
+    rows.append(obs)
+    true_means.append(true_mean(g))
+  recorded = np.array([o['mean_stress'] for o in rows], dtype=float)
+  true_means = np.asarray(true_means)
+  np.testing.assert_allclose(recorded, true_means, rtol=1e-9, atol=1e-12)
+  cat = pd.DataFrame({
+      't': [o['t'] for o in rows],
+      'M0': [o['released_stress'] for o in rows],
+      'injection_sum': [o.get('injection_sum', 0.0) for o in rows],
+      'mean_stress': recorded,
+  })
+  recon = reconstruct_mean_stress(
+      cat, g.conventions, L=g.n, loading_rate=g.loading_rate, mean0=mean0,
+  )
+  np.testing.assert_allclose(recon, recorded, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.slow
+def test_tier1_long_run_invariants():
+  """≥10⁴ events, L=16, d=0.02, thermal: apply 01/04/05/07 on every event."""
+  from collections import Counter
+
+  d = 0.02
+  loading = kv_from_d(d)
+  n_events = 10_000
+  g = make_thermal(
+      n=16, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
+      seed=0, anneal_thresholds=False, instrument=True,
+  )
+  fixed_thresholds(g, 1.0)
+  g.grid = g.to_device(np.random.default_rng(0).uniform(0.1, 0.75, (16, 16)))
+  g._reset_mean_stress_tracker()
+  n_sites = n_interior(g)
+  conv = g.conventions
+  max_av = 0
+  multi_slip = 0
+  for _ in range(n_events):
+    obs = g._update_step()
+    ev = g.event_log[-1]
+    # 01 budget
+    resid = stress_budget_residual(ev, conv, n_sites)
+    assert abs(resid) <= 1e-9 * max(1.0, abs(ev.sum_tau_before_load))
+    # 05 stable after event
+    assert not bool(g._active_mask().any())
+    # 04 labels + release rule
+    initiators = [
+        r for r in ev.releases if r.cause in (CAUSE_THERMAL, CAUSE_ATHERMAL)
+    ]
+    assert len(initiators) == 1
+    for r in ev.releases:
+      expect = conv.release_amount(
+          r.stress_at_release, r.threshold_at_release, r.cause
+      )
+      assert r.amount_released == pytest.approx(expect, abs=1e-10)
+    # 07 bookkeeping
+    m0 = sum(r.amount_released for r in ev.releases)
+    assert obs['released_stress'] == pytest.approx(m0, abs=1e-10)
+    by_wave = {}
+    for r in ev.releases:
+      by_wave.setdefault(r.wave_index, []).append(r.site)
+    for sites in by_wave.values():
+      assert len(sites) == len(set(sites))
+    max_av = max(max_av, obs['avalanche_size'])
+    counts = Counter(r.site for r in ev.releases)
+    if any(c > 1 for c in counts.values()):
+      multi_slip += 1
+  print(
+      f'[tier1_long] max_avalanche_size={max_av} multi_slip_events={multi_slip}'
+  )
+  assert max_av >= 1

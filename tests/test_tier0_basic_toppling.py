@@ -61,8 +61,15 @@ class Test0aAthermalSingleSite:
     assert rel.wave_index == 1
     assert rel.cause == CAUSE_ATHERMAL
     assert rel.stress_at_release == pytest.approx(1.0, abs=1e-12)
+    assert rel.post_failure_stress == pytest.approx(
+        g.conventions.post_failure_stress, abs=1e-15
+    )
+    # Measured amount (handed to redistribute) vs declared rule.
     assert rel.amount_released == pytest.approx(
-        g.conventions.release_amount(1.0, 1.0, CAUSE_ATHERMAL), abs=1e-12
+        g.conventions.release_amount(
+            rel.stress_at_release, rel.threshold_at_release, CAUSE_ATHERMAL
+        ),
+        abs=1e-12,
     )
     after = g.to_numpy(g.grid)
     assert after[SITE] == pytest.approx(0.0, abs=1e-15)
@@ -84,9 +91,9 @@ class Test0bNoEarlyFailure:
   def test_no_event_before_crossing(self):
     x = 0.1
     g = _athermal_single(x_gap=x)
-    # Advance loading almost to the athermal time without calling topple.
+    # Engine loading path to just before the athermal crossing.
     dt_almost = (x / KV) * (1.0 - 1e-9)
-    g.grid += KV * dt_almost
+    g.advance_loading(dt_almost)
     assert not bool(g._active_mask().any())
     assert float(g.grid[SITE]) < float(g.threshold[SITE])
     # Declared trigger is ≥ : at exactly τ=τ_th the site is active.
@@ -141,6 +148,9 @@ class Test0eThermalSingleSite:
     x = 0.35  # x/θ = 7
     omega0 = 1e3
     n_trials = 2000
+    # Exponential waiting times: relative SE of the mean is 1/√N.
+    # Accept within 4σ so RNG-consumption changes do not flip the test.
+    rel_tol = 4.0 / np.sqrt(n_trials)
     waits = []
     for trial in range(n_trials):
       g = make_thermal(
@@ -157,11 +167,16 @@ class Test0eThermalSingleSite:
       assert ev.releases[0].cause == CAUSE_THERMAL
       assert not ev.stress_mods  # no declared injection
       rel = ev.releases[0]
+      # v=0: stress at release equals the pre-event stress 1−x (no loading).
+      assert rel.stress_at_release == pytest.approx(1.0 - x, abs=1e-12)
       assert rel.amount_released == pytest.approx(
           g.conventions.release_amount(
               rel.stress_at_release, rel.threshold_at_release, CAUSE_THERMAL
           ),
           abs=1e-12,
+      )
+      assert rel.post_failure_stress == pytest.approx(
+          g.conventions.post_failure_stress, abs=1e-15
       )
       after = g.to_numpy(g.grid)
       share = ALPHA * rel.amount_released
@@ -169,7 +184,7 @@ class Test0eThermalSingleSite:
         assert after[nx, ny] == pytest.approx(share, abs=1e-10)
       waits.append(obs['dt'])
     expected = 1.0 / (omega0 * np.exp(-x / theta))
-    assert abs(np.mean(waits) - expected) / expected < 0.05
+    assert abs(np.mean(waits) - expected) / expected < rel_tol
 
 
 class Test0fRace:
