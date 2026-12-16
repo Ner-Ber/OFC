@@ -1,0 +1,46 @@
+# Shared pair-correlation binning and thresholds.
+# Times are in t0 = 1/omega0; lengths in lattice units.
+
+r:
+  exact_shell_n_max: 100          # one bin per attainable n=dx^2+dy^2 with n <= this
+  log_bins_per_decade: 10         # after exact shells, up to L/2, edges never split a shell
+
+tau:
+  bins_per_decade: 8
+  # tau_min >= max(100 * ulp(t_max), first positive edge); tau_max_global = max_runs(T/10)
+
+magnitude:
+  bin_width: 0.5
+  m_min: 0.0
+  min_ref_events: 30
+
+estimator:
+  e_min: 20                       # mask bins with E < e_min
+  subsample_pair_threshold: 1.0e10
+  pairs_per_second_estimate: 5.0e7  # for runtime table only
+  epsilon_tau_star: 0.1
+  xi_noise_se_factor: 2.0          # require g-1 > factor * SE(g)
+  xi_flag_frac_L: 0.125           # flag if xi > L/8
+  large_rupture_frac: 0.25        # flag if max rupture area >= this * L^2
+
+jackknife:
+  K: 8
+  # chunk by reference-event time; partners unrestricted; no min chunk vs tau_max
+
+plateau:
+  tail_frac: 0.20                 # last fraction used to estimate plateau level
+  window_frac: 0.02               # rolling window as fraction of N
+  window_min: 500
+  n_sigma: 3.0
+  remain_inside_frac: 0.95        # remaining windows must stay in band
+
+rescaled_cutoffs:
+  # S and tau* comparisons use a fixed multiple of c = theta/|xdot|
+  use: c                          # c | t_load
+  multiple_of_c: 10.0
+  multiple_of_t_load: 0.1
+
+c2_validation:
+  delta_t_t0: [3.0e11, 3.0e12, 1.0e13, 2.2e14]
+  theta: 2.76e-5
+  d: 4.0e-5
