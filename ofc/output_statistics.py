@@ -1,8 +1,109 @@
 """Avalanche size/timing helpers and Helmstetter catalog statistics."""
 
+from __future__ import annotations
+
+from typing import Any, Mapping, Optional, Union
+
 import numpy as np
 import pandas as pd
 from scipy import ndimage
+
+
+def reconstruct_mean_stress(
+    catalog: Union[pd.DataFrame, Mapping[str, Any]],
+    conventions: Any,
+    *,
+    L: Optional[int] = None,
+    loading_rate: Optional[float] = None,
+    mean0: float = 0.0,
+) -> np.ndarray:
+  """Rebuild ⟨τ⟩ after each event from catalog columns + declared conventions.
+
+  Analysis code must use this function (not a hand-written budget).
+
+  Catalog columns (DataFrame or mapping):
+    - ``t`` cumulative time, or ``dt`` per-event waiting times
+    - ``M0`` or ``released_stress`` — sum of released stress per event
+    - optional ``injection_sum`` — Σ declared injections this event
+    - optional ``boundary_loss`` — stress leaving the lattice beyond
+      ``d · Σ released`` (0 on a periodic fixed-α lattice)
+
+  Budget (interior mean):
+    ⟨τ⟩_i = mean0 + (1/L²) Σ_{j≤i}
+      [ L² · loading_rate · dt_j − d · M0_j + inj_j − boundary_j ]
+
+  which is equivalent to
+    mean0 + loading_rate · t_i − (d/L²) cumsum(M0)
+    + (1/L²) cumsum(inj − boundary).
+
+  ``conventions`` may be a ``ModelConventions`` instance or a mapping with
+  key ``dissipation_d``. ``loading_rate`` defaults to catalog meta / column
+  ``loading_rate`` when present.
+  """
+  if isinstance(catalog, pd.DataFrame):
+    frame = catalog
+  else:
+    frame = pd.DataFrame(catalog)
+
+  if L is None:
+    if 'L' in frame.columns:
+      L = int(frame['L'].iloc[0])
+    elif hasattr(conventions, 'init_stress') and isinstance(
+        getattr(conventions, 'init_stress', None), dict
+    ):
+      L = conventions.init_stress.get('L')
+    if L is None:
+      raise ValueError('L must be provided or present on the catalog')
+  L = int(L)
+  area = float(L) ** 2
+
+  if hasattr(conventions, 'dissipation_d'):
+    d = conventions.dissipation_d
+  elif isinstance(conventions, Mapping):
+    d = conventions.get('dissipation_d')
+  else:
+    d = getattr(conventions, 'get', lambda *_: None)('dissipation_d')
+  if d is None:
+    raise ValueError('conventions must declare dissipation_d')
+  d = float(d)
+
+  if 'M0' in frame.columns:
+    m0 = frame['M0'].to_numpy(dtype=np.float64)
+  elif 'released_stress' in frame.columns:
+    m0 = frame['released_stress'].to_numpy(dtype=np.float64)
+  else:
+    raise KeyError('catalog needs M0 or released_stress')
+
+  if 't' in frame.columns:
+    t = frame['t'].to_numpy(dtype=np.float64)
+  elif 'dt' in frame.columns:
+    t = np.cumsum(frame['dt'].to_numpy(dtype=np.float64))
+  else:
+    raise KeyError('catalog needs t or dt')
+
+  if loading_rate is None:
+    if 'loading_rate' in frame.columns:
+      loading_rate = float(frame['loading_rate'].iloc[0])
+    else:
+      raise ValueError('loading_rate must be provided')
+  loading_rate = float(loading_rate)
+
+  if 'injection_sum' in frame.columns:
+    inj = frame['injection_sum'].to_numpy(dtype=np.float64)
+  else:
+    inj = np.zeros_like(m0)
+
+  if 'boundary_loss' in frame.columns:
+    boundary = frame['boundary_loss'].to_numpy(dtype=np.float64)
+  else:
+    boundary = np.zeros_like(m0)
+
+  return (
+      float(mean0)
+      + loading_rate * t
+      - (d / area) * np.cumsum(m0)
+      + (1.0 / area) * np.cumsum(inj - boundary)
+  )
 
 
 def n_sites_to_avalanche_size_and_time(n_sites):

@@ -344,17 +344,35 @@ def mean_stress_from_catalog(
     d: float,
     v: float,
     L: int,
+    injection_sum: np.ndarray | None = None,
+    boundary_loss: np.ndarray | None = None,
+    mean0: float = 0.0,
 ) -> np.ndarray:
-  """Reconstruct mean stress after each event.
+  """Reconstruct mean stress after each event via ``reconstruct_mean_stress``.
 
-  mean_stress[i] = K*v*t_phys[i] - (d/L^2)*cumsum(M0)[i]
+  Includes declared injections (and optional boundary losses). The older
+  formula omitted injections and disagreed with the true grid mean when a
+  model raises a thermal initiator (or otherwise injects stress).
 
   ``t_phys`` must be the simulation clock (not t0 units).
+  ``loading_rate`` is ``K(d) * v`` with ``K = 4d/(1-d)``.
   """
+  from ofc.output_statistics import reconstruct_mean_stress
+
   t_phys = np.asarray(t_phys, dtype=np.float64).ravel()
   M0 = np.asarray(M0, dtype=np.float64).ravel()
-  K = weiss_K(d)
-  return K * float(v) * t_phys - (float(d) / float(L) ** 2) * np.cumsum(M0)
+  data = {'t': t_phys, 'M0': M0}
+  if injection_sum is not None:
+    data['injection_sum'] = np.asarray(injection_sum, dtype=np.float64).ravel()
+  if boundary_loss is not None:
+    data['boundary_loss'] = np.asarray(boundary_loss, dtype=np.float64).ravel()
+  return reconstruct_mean_stress(
+      data,
+      {'dissipation_d': float(d)},
+      L=int(L),
+      loading_rate=weiss_K(d) * float(v),
+      mean0=float(mean0),
+  )
 
 
 def detect_mean_stress_plateau(
