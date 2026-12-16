@@ -27,6 +27,184 @@ except ImportError:  # pragma: no cover - optional accelerator
   _njit = None
 
 
+_CUDA_TOPPLE_KERNEL_CACHE = {}
+_CUDA_TOPPLE_KERNEL_SRC = r'''
+extern "C" __global__
+void thermal_ofc_topple_periodic_nn4(
+    double* grid,
+    double* threshold,
+    const double* thresh_pool,
+    int pool_len,
+    int anneal,
+    int n0,
+    int n1,
+    double alpha,
+    int* q_cur,
+    int* q_nxt,
+    double* stress_buf,
+    int* in_nxt,
+    int* failed_mark,
+    int* failed_list,
+    int init_count,
+    int init_failed_len,
+    int init_pool_pos,
+    int init_buf_id,
+    int event_id,
+    double* out_released_stress,
+    int* out_scalars
+) {
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+
+    __shared__ int cur_len;
+    __shared__ int nxt_len;
+    __shared__ int failed_len;
+    __shared__ int iters;
+    __shared__ int total_releases;
+    __shared__ int pool_pos;
+    __shared__ int buf_id;
+    __shared__ double s_red[256];
+
+    if (tid == 0) {
+        cur_len = init_count;
+        nxt_len = 0;
+        failed_len = init_failed_len;
+        iters = 0;
+        total_releases = 0;
+        pool_pos = init_pool_pos;
+        buf_id = init_buf_id;
+    }
+    __syncthreads();
+
+    double local_stress = 0.0;
+    int* cur = (buf_id == 0) ? q_cur : q_nxt;
+    int* nxt = (buf_id == 0) ? q_nxt : q_cur;
+
+    while (cur_len > 0) {
+        if (anneal && (pool_pos + cur_len > pool_len)) {
+            break;
+        }
+        // Phase 1: snapshot stresses, zero toppling sites, anneal thresholds,
+        // and record each site's first failure in this event.
+        for (int i = tid; i < cur_len; i += bdim) {
+            int idx = cur[i];
+            double s = grid[idx];
+            stress_buf[i] = s;
+            local_stress += s;
+            grid[idx] = 0.0;
+            if (anneal) {
+                threshold[idx] = thresh_pool[pool_pos + i];
+            }
+            if (failed_mark[idx] != event_id) {
+                if (atomicExch(&failed_mark[idx], event_id) != event_id) {
+                    int pos = atomicAdd(&failed_len, 1);
+                    failed_list[pos] = idx;
+                }
+            }
+        }
+        __syncthreads();
+
+        // Phase 2: parallel stress redistribution to 4 periodic neighbors.
+        for (int i = tid; i < cur_len; i += bdim) {
+            int idx = cur[i];
+            int x = idx / n1;
+            int y = idx - x * n1;
+            double w = alpha * stress_buf[i];
+            int x_up = (x + 1 < n0) ? (x + 1) : 0;
+            int x_dn = (x > 0) ? (x - 1) : (n0 - 1);
+            int y_rt = (y + 1 < n1) ? (y + 1) : 0;
+            int y_lt = (y > 0) ? (y - 1) : (n1 - 1);
+            atomicAdd(&grid[x_up * n1 + y], w);
+            atomicAdd(&grid[x_dn * n1 + y], w);
+            atomicAdd(&grid[x * n1 + y_rt], w);
+            atomicAdd(&grid[x * n1 + y_lt], w);
+        }
+        __syncthreads();
+
+        // Phase 3: collect deduplicated next-wave active neighbors.
+        for (int i = tid; i < cur_len; i += bdim) {
+            int idx = cur[i];
+            int x = idx / n1;
+            int y = idx - x * n1;
+            int x_up = (x + 1 < n0) ? (x + 1) : 0;
+            int x_dn = (x > 0) ? (x - 1) : (n0 - 1);
+            int y_rt = (y + 1 < n1) ? (y + 1) : 0;
+            int y_lt = (y > 0) ? (y - 1) : (n1 - 1);
+            int nbrs[4] = {
+                x_up * n1 + y,
+                x_dn * n1 + y,
+                x * n1 + y_rt,
+                x * n1 + y_lt
+            };
+            for (int k = 0; k < 4; ++k) {
+                int nb = nbrs[k];
+                if (grid[nb] >= threshold[nb]) {
+                    if (atomicExch(&in_nxt[nb], 1) == 0) {
+                        int pos = atomicAdd(&nxt_len, 1);
+                        nxt[pos] = nb;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        int nl = nxt_len;
+        for (int i = tid; i < nl; i += bdim) {
+            in_nxt[nxt[i]] = 0;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            if (anneal) {
+                pool_pos += cur_len;
+            }
+            total_releases += cur_len;
+            iters += 1;
+            cur_len = nxt_len;
+            nxt_len = 0;
+            buf_id ^= 1;
+        }
+        int* tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+        __syncthreads();
+    }
+
+    s_red[tid] = local_stress;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_red[tid] += s_red[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        *out_released_stress = s_red[0];
+        out_scalars[0] = iters;
+        out_scalars[1] = total_releases;
+        out_scalars[2] = failed_len;
+        out_scalars[3] = pool_pos;
+        out_scalars[4] = cur_len;
+        out_scalars[5] = buf_id;
+    }
+}
+'''
+
+
+def _get_cuda_topple_kernel():
+  """Return the cached CuPy RawKernel for periodic NN4 parallel avalanches."""
+  if _cupy_module is None:
+    raise ImportError('fast_cuda requires cupy')
+  dev_id = int(_cupy_module.cuda.Device().id)
+  kernel = _CUDA_TOPPLE_KERNEL_CACHE.get(dev_id)
+  if kernel is None:
+    kernel = _cupy_module.RawKernel(
+        _CUDA_TOPPLE_KERNEL_SRC, 'thermal_ofc_topple_periodic_nn4'
+    )
+    _CUDA_TOPPLE_KERNEL_CACHE[dev_id] = kernel
+  return kernel
+
+
 def helmstetter_alpha(k, n_neighbors=4):
   """Helmstetter dissipation: alpha = 1 / (n_neighbors + k)."""
   if k < 0:
@@ -202,7 +380,9 @@ class BaseGrid:
     self.time = float(state['time'])
     self.rng.bit_generator.state = copy.deepcopy(state['rng_state'])
     self._pending_initiator = state.get('pending_initiator')
+    self._pending_single_wave0 = False
     self._alpha_field = None
+    self._cuda_fast = None
 
   def save_cache_to_file(self, save_dir: str, comment: str = '') -> None:
     """Saves the cache to a file."""
@@ -594,15 +774,18 @@ class NNCoulombFrictionGrid(BaseGrid):
   def _summarize_failures(self, failed_once, releases):
     """Scalar avalanche stats without shipping the full lattice to host.
 
-    ``failed_ij`` is optional: building it forces a full-grid DtoH copy and
-    grows with rupture size, which dominates long production catalogs.
+    ``failed_ij`` is optional: building it on GPU extracts only the failed
+    coordinates via ``xp.argwhere`` instead of copying the full lattice mask.
     """
     inside_failed = self._inside(failed_once)
     inside_releases = self._inside(releases)
     avalanche_size = int(inside_failed.sum())
     number_of_releases = int(inside_releases.sum())
     if self.store_failed_ij:
-      failed_ij = np.argwhere(self.to_numpy(inside_failed))
+      if self.device == 'cuda':
+        failed_ij = self.to_numpy(self.xp.argwhere(inside_failed))
+      else:
+        failed_ij = np.argwhere(self.to_numpy(inside_failed))
     else:
       failed_ij = np.zeros((0, 2), dtype=int)
     return avalanche_size, number_of_releases, failed_ij
@@ -649,6 +832,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       anneal_thresholds=False,
       delta_th=0.0,
       *args,
+      fast_cuda=False,
       **kwargs,
   ):
     super().__init__(*args, **kwargs)
@@ -659,6 +843,9 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     )
     self.anneal_thresholds = bool(anneal_thresholds)
     self.delta_th = float(delta_th)
+    self.fast_cuda = bool(fast_cuda)
+    self._cuda_fast = None
+    self._pending_single_wave0 = False
     self._failed_sites_last = None
     self._last_failed_ij = np.zeros((0, 2), dtype=int)
     if self.anneal_thresholds:
@@ -671,15 +858,18 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'loading_rate': self.loading_rate,
         'anneal_thresholds': self.anneal_thresholds,
         'delta_th': self.delta_th,
+        'fast_cuda': self.fast_cuda,
     })
 
   def _gaps(self):
     return self.threshold - self.grid
 
-  def _athermal_dt_and_site(self):
+  def _athermal_dt_and_site(self, gaps=None):
     xp = self.xp
-    gaps = self._gaps().copy()
+    if gaps is None:
+      gaps = self._gaps()
     if not self.periodic:
+      gaps = gaps.copy()
       gaps[~self.inside_logical] = xp.inf
     flat = int(xp.argmin(gaps))
     # Host unravel: CuPy rejects Python int indices under NEP 50.
@@ -693,7 +883,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       return np.inf, x, y
     return x_min / self.loading_rate, x, y
 
-  def _thermal_dt_and_site(self):
+  def _thermal_dt_and_site(self, gaps=None):
     """Weiss et al. kMC Method 2 with time-dependent rates.
 
     Waiting time uses the summed Boltzmann factor in their equation (5).
@@ -703,7 +893,8 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     if self.theta <= 0 or self.omega0 <= 0:
       return np.inf, -1, -1
     xp = self.xp
-    gaps = self._gaps()
+    if gaps is None:
+      gaps = self._gaps()
     if not self.periodic:
       mask = self.inside_logical
       x_vals = gaps[mask]
@@ -754,8 +945,9 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     return float(dt), int(xs[choice]), int(ys[choice])
 
   def _drive(self):
-    dt_ath, x_ath, y_ath = self._athermal_dt_and_site()
-    dt_th, x_th, y_th = self._thermal_dt_and_site()
+    gaps = self._gaps()
+    dt_ath, x_ath, y_ath = self._athermal_dt_and_site(gaps=gaps)
+    dt_th, x_th, y_th = self._thermal_dt_and_site(gaps=gaps)
     if dt_th < dt_ath:
       dt = dt_th
       initiator = (x_th, y_th)
@@ -768,8 +960,19 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       raise RuntimeError('No finite waiting time for next event')
     xi, yi = initiator
     # Gap at race time (before this step's loading); sets f=ω0 e^{-x/θ}.
-    initiator_gap = float(self._gaps()[xi, yi])
-    self.grid = self.grid + self.loading_rate * dt
+    initiator_gap = float(gaps[xi, yi])
+    d_load = self.loading_rate * dt
+    if (
+        initiator_type == 'thermal'
+        and self.periodic
+        and self.loading_rate > 0
+        and np.isfinite(dt_ath)
+    ):
+      margin = (dt_ath - dt_th) * self.loading_rate
+      self._pending_single_wave0 = margin > 1e-12 * max(1.0, abs(self.f_s))
+    else:
+      self._pending_single_wave0 = False
+    self.grid += d_load
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
     if initiator_type == 'thermal':
@@ -810,7 +1013,205 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       return
     self.threshold[xs, ys] = self._sample_thresholds(n_sites)
 
+  def _can_use_fast_cuda(self):
+    if not (
+        self.fast_cuda
+        and self.device == 'cuda'
+        and self.periodic
+        and self.boundary_size == 0
+        and self.redistributor is None
+        and self.k is None
+        and self.f_s > 0
+    ):
+      return False
+    n0, n1 = self.grid.shape
+    return n0 >= 1 and n1 >= 1 and (n0 * n1) < 2_000_000_000
+
+  def _ensure_cuda_fast_state(self):
+    xp = self.xp
+    shape = tuple(int(s) for s in self.grid.shape)
+    state = getattr(self, '_cuda_fast', None)
+    if state is not None and state['shape'] == shape:
+      return state
+    n0, n1 = shape
+    n_tot = n0 * n1
+    pool_len = max(262_144, n_tot) if self.anneal_thresholds else 1
+    thresh_pool = (
+        xp.ascontiguousarray(self._sample_thresholds(pool_len), dtype=xp.float64)
+        if self.anneal_thresholds
+        else xp.zeros(1, dtype=xp.float64)
+    )
+    state = {
+        'shape': shape,
+        'n_tot': n_tot,
+        'q_cur': xp.empty(n_tot, dtype=xp.int32),
+        'q_nxt': xp.empty(n_tot, dtype=xp.int32),
+        'stress_buf': xp.empty(n_tot, dtype=xp.float64),
+        'in_nxt': xp.zeros(n_tot, dtype=xp.int32),
+        'failed_mark': xp.zeros(n_tot, dtype=xp.int32),
+        'failed_list': xp.empty(n_tot, dtype=xp.int32),
+        'thresh_pool': thresh_pool,
+        'pool_len': int(pool_len),
+        'pool_pos': 0,
+        'event_id': 0,
+        'out_stress': xp.zeros(1, dtype=xp.float64),
+        'out_scalars': xp.zeros(6, dtype=xp.int32),
+        'kernel': _get_cuda_topple_kernel(),
+    }
+    self._cuda_fast = state
+    return state
+
+  def _topple_fast_cuda(self):
+    """Fused single-block CUDA avalanche kernel for periodic 4-NN lattices.
+
+    Runs all parallel toppling waves on-device with a pre-drawn GPU threshold
+    pool (statistically identical i.i.d. annealed thresholds, not bit-identical
+    to per-wave host RNG draws).
+    """
+    xp = self.xp
+    if not self.grid.flags.c_contiguous or self.grid.dtype != xp.float64:
+      self.grid = xp.ascontiguousarray(self.grid, dtype=xp.float64)
+    if (
+        not self.threshold.flags.c_contiguous
+        or self.threshold.dtype != xp.float64
+    ):
+      self.threshold = xp.ascontiguousarray(self.threshold, dtype=xp.float64)
+
+    n0, n1 = int(self.grid.shape[0]), int(self.grid.shape[1])
+    state = self._ensure_cuda_fast_state()
+
+    pending = getattr(self, '_pending_initiator', None)
+    single_wave0 = bool(getattr(self, '_pending_single_wave0', False))
+    self._pending_single_wave0 = False
+    initiator_gap = float('nan')
+    if pending is not None:
+      initiator_x, initiator_y, initiator_type = pending[0], pending[1], pending[2]
+      if len(pending) > 3:
+        initiator_gap = float(pending[3])
+    else:
+      initiator_x = initiator_y = -1
+      initiator_type = 'athermal'
+
+    if single_wave0 and initiator_x >= 0:
+      state['q_cur'][0] = np.int32(initiator_x * n1 + initiator_y)
+      init_count = 1
+    else:
+      init_flat = xp.flatnonzero(self._active_mask())
+      init_count = int(init_flat.size)
+      if init_count > 0:
+        state['q_cur'][:init_count] = init_flat.astype(xp.int32, copy=False)
+        if initiator_x < 0:
+          first_flat = int(init_flat[0])
+          initiator_x, initiator_y = divmod(first_flat, n1)
+
+    if init_count == 0:
+      self._pending_initiator = None
+      failed_ij = np.zeros(
+          (0, 2), dtype=np.int32 if self.store_failed_ij else int
+      )
+      self._last_failed_ij = failed_ij
+      return {
+          'number_of_iterations': 0,
+          'avalanche_size': 0,
+          'number_of_releases': 0,
+          'released_stress': 0.0,
+          'initiator_x': initiator_x,
+          'initiator_y': initiator_y,
+          'initiator_type': initiator_type,
+          'initiator_gap': initiator_gap,
+          'failed_ij': failed_ij,
+      }
+
+    event_id = state['event_id'] + 1
+    if event_id >= 2_000_000_000:
+      state['failed_mark'].fill(0)
+      event_id = 1
+    state['event_id'] = event_id
+
+    cur_count = init_count
+    cur_buf_id = 0
+    failed_count = 0
+    total_iters = 0
+    total_releases = 0
+    released_stress = 0.0
+    pool_pos = state['pool_pos']
+    pool_len = state['pool_len']
+    anneal = 1 if self.anneal_thresholds else 0
+    kernel = state['kernel']
+
+    while cur_count > 0:
+      if anneal and (pool_pos + cur_count > pool_len):
+        state['thresh_pool'] = xp.ascontiguousarray(
+            self._sample_thresholds(pool_len), dtype=xp.float64
+        )
+        pool_pos = 0
+      kernel(
+          (1,),
+          (256,),
+          (
+              self.grid,
+              self.threshold,
+              state['thresh_pool'],
+              np.int32(pool_len),
+              np.int32(anneal),
+              np.int32(n0),
+              np.int32(n1),
+              np.float64(self.alpha_bulk),
+              state['q_cur'],
+              state['q_nxt'],
+              state['stress_buf'],
+              state['in_nxt'],
+              state['failed_mark'],
+              state['failed_list'],
+              np.int32(cur_count),
+              np.int32(failed_count),
+              np.int32(pool_pos),
+              np.int32(cur_buf_id),
+              np.int32(event_id),
+              state['out_stress'],
+              state['out_scalars'],
+          ),
+      )
+      sc = state['out_scalars'].get()
+      released_stress += float(state['out_stress'].get()[0])
+      total_iters += int(sc[0])
+      total_releases += int(sc[1])
+      failed_count = int(sc[2])
+      pool_pos = int(sc[3])
+      cur_count = int(sc[4])
+      cur_buf_id = int(sc[5])
+
+    state['pool_pos'] = pool_pos
+    self._pending_initiator = None
+
+    if self.store_failed_ij:
+      if failed_count > 0:
+        flat_f = state['failed_list'][:failed_count].get()
+        flat_f.sort()
+        failed_ij = np.column_stack((flat_f // n1, flat_f % n1)).astype(
+            np.int32, copy=False
+        )
+      else:
+        failed_ij = np.zeros((0, 2), dtype=np.int32)
+    else:
+      failed_ij = np.zeros((0, 2), dtype=int)
+
+    self._last_failed_ij = failed_ij
+    return {
+        'number_of_iterations': total_iters,
+        'avalanche_size': failed_count,
+        'number_of_releases': total_releases,
+        'released_stress': released_stress,
+        'initiator_x': initiator_x,
+        'initiator_y': initiator_y,
+        'initiator_type': initiator_type,
+        'initiator_gap': initiator_gap,
+        'failed_ij': failed_ij,
+    }
+
   def _topple(self):
+    if self._can_use_fast_cuda():
+      return self._topple_fast_cuda()
     xp = self.xp
     failed_once = xp.zeros_like(self.grid, dtype=bool)
     releases = xp.zeros_like(self.grid, dtype=xp.int64)
@@ -818,6 +1219,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     number_of_iterations = 0
 
     pending = getattr(self, '_pending_initiator', None)
+    self._pending_single_wave0 = False
     initiator_gap = float('nan')
     if pending is not None:
       initiator_x, initiator_y, initiator_type = pending[0], pending[1], pending[2]

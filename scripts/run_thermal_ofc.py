@@ -25,6 +25,8 @@ defaults to 0. Seed is not published; it defaults to 0.
 """
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -83,10 +85,21 @@ def dissipation_for_lattice(n, n_paper=None, d_paper=None, gamma=1.37):
   return float(d_paper * (n_paper / n) ** (2.0 / gamma))
 
 
+def d_from_alpha(alpha):
+  """Convert sharing parameter alpha = (1 - d) / 4 to dissipation d."""
+  alpha = float(alpha)
+  if not (0.0 < alpha < 0.25):
+    raise ValueError(f"alpha must lie in (0, 0.25), got {alpha!r}")
+  return _num(1.0 - 4.0 * alpha)
+
+
 def weiss_loading(d, v=None):
   """alpha = (1-d)/4 and tectonic rate |xdot| = K v, with K = 4d/(1-d)."""
   if v is None:
     v = DEFAULTS["v_plate"]
+  d = float(d)
+  if not (0.0 < d < 1.0):
+    raise ValueError(f"dissipation d must lie in (0, 1), got {d!r}")
   alpha = (1.0 - d) / 4.0
   loading_rate = (4.0 * d / (1.0 - d)) * v
   return alpha, loading_rate
@@ -358,13 +371,23 @@ def _slim_observable(row):
   return {key: value for key, value in row.items() if key != "failed_ij"}
 
 
-def write_catalog_chunk(dest, phase, start, end, rows):
+def _pack_observable(row):
+  """Keep ``failed_ij`` in compact int32 coordinates for rupture geometry."""
+  out = dict(row)
+  if "failed_ij" in out and out["failed_ij"] is not None:
+    arr = np.asarray(out["failed_ij"], dtype=np.int32)
+    out["failed_ij"] = arr.reshape((-1, 2)) if arr.size else np.zeros((0, 2), dtype=np.int32)
+  return out
+
+
+def write_catalog_chunk(dest, phase, start, end, rows, *, store_failed_ij=False):
   """Append one chunk file; does not rewrite earlier events."""
   folder = _chunk_dir(dest, phase)
   folder.mkdir(parents=True, exist_ok=True)
   path = folder / f"{int(start):09d}_{int(end):09d}.joblib"
   tmp = path.with_suffix(".partial")
-  joblib.dump([_slim_observable(row) for row in rows], tmp)
+  packer = _pack_observable if store_failed_ij else _slim_observable
+  joblib.dump([packer(row) for row in rows], tmp)
   tmp.replace(path)
   return path
 
@@ -434,7 +457,13 @@ def load_partial_catalogs(params):
   return thermal, athermal, progress
 
 
-def _make_grid(theta, params, device="cpu", store_failed_ij=False):
+def _make_grid(
+    theta,
+    params,
+    device="cpu",
+    store_failed_ij=False,
+    fast_cuda=False,
+):
   alpha, loading = weiss_loading(params["d"], params["v_plate"])
   grid = ThermalOFCGrid(
       theta=float(theta),
@@ -453,6 +482,7 @@ def _make_grid(theta, params, device="cpu", store_failed_ij=False):
       seed=params["seed"],
       device=device,
       store_failed_ij=store_failed_ij,
+      fast_cuda=fast_cuda,
   )
   grid.grid[:] = 0.0
   return grid
@@ -496,6 +526,8 @@ def _run_one(
     device="cpu",
     display_progress=True,
     stop_after=None,
+    store_failed_ij=False,
+    fast_cuda=False,
 ):
   """Simulate one catalog phase with optional mid-run checkpoints.
 
@@ -520,7 +552,13 @@ def _run_one(
 
   events_done = 0
   wall = float(phases_meta.get(phase, {}).get("wall_s", 0.0))
-  grid = _make_grid(theta, params, device=device, store_failed_ij=False)
+  grid = _make_grid(
+      theta,
+      params,
+      device=device,
+      store_failed_ij=store_failed_ij,
+      fast_cuda=fast_cuda,
+  )
   restored = False
 
   latest_state = dest / "checkpoints" / "latest" / "state.joblib"
@@ -541,11 +579,19 @@ def _run_one(
       if legacy.is_file():
         legacy_rows = joblib.load(legacy)
         if legacy_rows:
-          write_catalog_chunk(dest, phase, 0, len(legacy_rows), legacy_rows)
+          write_catalog_chunk(
+              dest,
+              phase,
+              0,
+              len(legacy_rows),
+              legacy_rows,
+              store_failed_ij=store_failed_ij,
+          )
           events_done = max(events_done, len(legacy_rows))
     restored = True
     print(
-        f"resume {phase} at {events_done}/{target} from {latest_state.parent}"
+        f"resume {phase} at {events_done}/{target} from {latest_state.parent}",
+        flush=True,
     )
 
   if events_done == 0 and params["transient"] and not restored:
@@ -572,7 +618,12 @@ def _run_one(
     chunk_start = events_done
     events_done += chunk
     write_catalog_chunk(
-        dest, phase, chunk_start, events_done, grid.observables
+        dest,
+        phase,
+        chunk_start,
+        events_done,
+        grid.observables,
+        store_failed_ij=store_failed_ij,
     )
     # Drop chunk rows immediately; only the lattice stays resident.
     grid.observables = []
@@ -589,7 +640,11 @@ def _run_one(
         state=grid.export_resume_state(),
         phases_meta=phases_meta,
     )
-    print(f"checkpoint {phase} {events_done}/{target} ({wall:.1f}s)")
+    rate = events_done / max(wall, 1e-9)
+    print(
+        f"checkpoint {phase} {events_done}/{target} ({wall:.1f}s, {rate:.0f} ev/s)",
+        flush=True,
+    )
 
   catalog_rows = load_catalog_chunks(dest, phase)
   if events_done < target:
@@ -608,6 +663,7 @@ def _run_one(
           "wall_s": float(wall),
           "last_ckpt": "checkpoints/latest",
           "phases": phases_meta,
+          "store_failed_ij": bool(store_failed_ij),
       },
   )
   return frame, wall
@@ -651,6 +707,20 @@ def save_catalogs(params, thermal, athermal):
   return dest
 
 
+@contextlib.contextmanager
+def _athermal_lock(params):
+  """Serialize creation of the shared θ = 0 cache across concurrent workers."""
+  CACHE_ROOT.mkdir(parents=True, exist_ok=True)
+  digest = athermal_cache_dir(params).name
+  lock_path = CACHE_ROOT / f".athermal_{digest}.lock"
+  with open(lock_path, "a+") as handle:
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    try:
+      yield
+    finally:
+      fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def ensure_athermal(
     params,
     *,
@@ -659,35 +729,41 @@ def ensure_athermal(
     resume=True,
     device="cpu",
     display_progress=True,
+    store_failed_ij=False,
+    fast_cuda=False,
 ):
   """Load or simulate the shared athermal catalog for this parameter family.
 
   Returns ``(frame, wall_s, reused)``.
   """
-  if not force:
-    existing = find_athermal_path(params)
-    if existing is not None:
-      shared = _materialize_shared_athermal(params, existing)
-      print(f"reusing athermal {shared} (from {existing})")
-      return joblib.load(shared), 0.0, True
+  with _athermal_lock(params):
+    if not force:
+      existing = find_athermal_path(params)
+      if existing is not None:
+        shared = _materialize_shared_athermal(params, existing)
+        print(f"reusing athermal {shared} (from {existing})", flush=True)
+        return joblib.load(shared), 0.0, True
 
-  ath_params = athermal_params(params)
-  dest = _ensure_run_dir(ath_params, force=force)
-  print(
-      f"running shared athermal seed={ath_params['seed']} n={ath_params['n']} "
-      f"device={device} -> {dest}"
-  )
-  frame, wall = _run_one(
-      0.0,
-      ath_params,
-      dest=dest,
-      phase="athermal",
-      checkpoint_every=checkpoint_every,
-      resume=resume and not force,
-      device=device,
-      display_progress=display_progress,
-  )
-  return frame, wall, False
+    ath_params = athermal_params(params)
+    dest = _ensure_run_dir(ath_params, force=force)
+    print(
+        f"running shared athermal seed={ath_params['seed']} n={ath_params['n']} "
+        f"device={device} -> {dest}",
+        flush=True,
+    )
+    frame, wall = _run_one(
+        0.0,
+        ath_params,
+        dest=dest,
+        phase="athermal",
+        checkpoint_every=checkpoint_every,
+        resume=resume and not force,
+        device=device,
+        display_progress=display_progress,
+        store_failed_ij=store_failed_ij,
+        fast_cuda=fast_cuda,
+    )
+    return frame, wall, False
 
 
 def run_and_cache(
@@ -697,80 +773,101 @@ def run_and_cache(
     resume=True,
     device="cpu",
     display_progress=True,
+    store_failed_ij=False,
+    fast_cuda=False,
 ):
   """Return cached catalogs, simulating only when this parameter set is new."""
   path = cache_dir(params)
   if cache_exists(params) and not force:
-    print(f"cache hit {path}")
+    print(f"cache hit {path}", flush=True)
     return load_catalogs(params)
-  dest = _ensure_run_dir(params, force=force)
-  print(
-      f"running seed={params['seed']} n={params['n']} device={device} -> {dest}"
-  )
-  thermal, wall_th = _run_one(
-      params["theta"],
-      params,
-      dest=dest,
-      phase="thermal",
-      checkpoint_every=checkpoint_every,
-      resume=resume and not force,
-      device=device,
-      display_progress=display_progress,
-  )
-  if _num(params["theta"]) == 0.0:
-    # θ = 0 thermal catalog is already athermal; publish it as the shared one.
-    th_path = dest / "thermal.joblib"
-    if not th_path.is_file():
-      joblib.dump(thermal, th_path)
-    ath_path = dest / "athermal.joblib"
-    if not ath_path.is_file():
-      _link_or_copy(th_path, ath_path)
-    athermal, wall_ath, reused = thermal, 0.0, True
-    print(f"θ = 0: using thermal catalog as shared athermal at {ath_path}")
-  else:
-    athermal, wall_ath, reused = ensure_athermal(
+  is_athermal = _num(params["theta"]) == 0.0
+  lock_ctx = _athermal_lock(params) if is_athermal else contextlib.nullcontext()
+  with lock_ctx:
+    if cache_exists(params) and not force:
+      print(f"cache hit {path}", flush=True)
+      return load_catalogs(params)
+    dest = _ensure_run_dir(params, force=force)
+    print(
+        f"running seed={params['seed']} n={params['n']} device={device} "
+        f"fast_cuda={bool(fast_cuda and device == 'cuda')} "
+        f"store_failed_ij={bool(store_failed_ij)} -> {dest}",
+        flush=True,
+    )
+    thermal, wall_th = _run_one(
+        params["theta"],
         params,
-        force=force,
+        dest=dest,
+        phase="thermal",
         checkpoint_every=checkpoint_every,
         resume=resume and not force,
         device=device,
         display_progress=display_progress,
+        store_failed_ij=store_failed_ij,
+        fast_cuda=fast_cuda,
     )
-  if len(thermal) < params["n_events"] or len(athermal) < params["n_events"]:
+    if is_athermal:
+      # θ = 0 thermal catalog is already athermal; publish it as the shared one.
+      th_path = dest / "thermal.joblib"
+      if not th_path.is_file():
+        joblib.dump(thermal, th_path)
+      ath_path = dest / "athermal.joblib"
+      if not ath_path.is_file():
+        _link_or_copy(th_path, ath_path)
+      athermal, wall_ath, reused = thermal, 0.0, True
+      print(
+          f"θ = 0: using thermal catalog as shared athermal at {ath_path}",
+          flush=True,
+      )
+    else:
+      athermal, wall_ath, reused = ensure_athermal(
+          params,
+          force=force,
+          checkpoint_every=checkpoint_every,
+          resume=resume and not force,
+          device=device,
+          display_progress=display_progress,
+          store_failed_ij=store_failed_ij,
+          fast_cuda=fast_cuda,
+      )
+    if len(thermal) < params["n_events"] or len(athermal) < params["n_events"]:
+      print(
+          f"incomplete run at {dest}: thermal={len(thermal)} "
+          f"athermal={len(athermal)} target={params['n_events']}",
+          flush=True,
+      )
+      return thermal, athermal
+    progress = _read_progress(dest) or {}
+    phases = dict(progress.get("phases") or {})
+    phases.setdefault(
+        "thermal",
+        {"events_done": int(params["n_events"]), "wall_s": float(wall_th)},
+    )
+    phases["athermal"] = {
+        "events_done": int(params["n_events"]),
+        "wall_s": float(wall_ath),
+        "reused": bool(reused),
+    }
+    _write_json_atomic(
+        dest / "progress.json",
+        {
+            "phase": "done",
+            "events_done": int(params["n_events"]),
+            "target_events": int(params["n_events"]),
+            "wall_s": float(wall_th + wall_ath),
+            "last_ckpt": progress.get("last_ckpt"),
+            "phases": phases,
+            "store_failed_ij": bool(store_failed_ij),
+        },
+    )
+    saved = save_catalogs(params, thermal, athermal)
+    reused_note = " (reused)" if reused else ""
     print(
-        f"incomplete run at {dest}: thermal={len(thermal)} "
-        f"athermal={len(athermal)} target={params['n_events']}"
+        f"cached {saved}  thermal {len(thermal)} events in {wall_th:.1f}s, "
+        f"athermal {len(athermal)} events in {wall_ath:.1f}s{reused_note}",
+        flush=True,
     )
     return thermal, athermal
-  progress = _read_progress(dest) or {}
-  phases = dict(progress.get("phases") or {})
-  phases.setdefault(
-      "thermal",
-      {"events_done": int(params["n_events"]), "wall_s": float(wall_th)},
-  )
-  phases["athermal"] = {
-      "events_done": int(params["n_events"]),
-      "wall_s": float(wall_ath),
-      "reused": bool(reused),
-  }
-  _write_json_atomic(
-      dest / "progress.json",
-      {
-          "phase": "done",
-          "events_done": int(params["n_events"]),
-          "target_events": int(params["n_events"]),
-          "wall_s": float(wall_th + wall_ath),
-          "last_ckpt": progress.get("last_ckpt"),
-          "phases": phases,
-      },
-  )
-  saved = save_catalogs(params, thermal, athermal)
-  reused_note = " (reused)" if reused else ""
-  print(
-      f"cached {saved}  thermal {len(thermal)} events in {wall_th:.1f}s, "
-      f"athermal {len(athermal)} events in {wall_ath:.1f}s{reused_note}"
-  )
-  return thermal, athermal
 
 
 def _parser():
@@ -784,11 +881,18 @@ def _parser():
   parser.add_argument("--delta-th", type=float, default=DEFAULTS["delta_th"])
   parser.add_argument("--f-s", type=float, default=DEFAULTS["f_s"])
   parser.add_argument("--v-plate", type=float, default=DEFAULTS["v_plate"])
-  parser.add_argument(
+  dissip = parser.add_mutually_exclusive_group()
+  dissip.add_argument(
       "--d",
       type=float,
-      default=DEFAULTS["d"],
+      default=None,
       help="Dissipation d = 1 - 4*alpha. Published runs use 4e-5.",
+  )
+  dissip.add_argument(
+      "--alpha",
+      type=float,
+      default=None,
+      help="Sharing parameter alpha = (1 - d) / 4 (mutually exclusive with --d).",
   )
   parser.add_argument(
       "--checkpoint-every",
@@ -801,6 +905,36 @@ def _parser():
       choices=("cpu", "cuda"),
       default="cpu",
       help="Lattice device. cuda requires cupy (not bit-identical to cpu).",
+  )
+  fast_cuda = parser.add_mutually_exclusive_group()
+  fast_cuda.add_argument(
+      "--fast-cuda",
+      dest="fast_cuda",
+      action="store_true",
+      default=None,
+      help=(
+          "Use the fused single-kernel CUDA avalanche engine "
+          "(default: enabled when --device cuda)."
+      ),
+  )
+  fast_cuda.add_argument(
+      "--no-fast-cuda",
+      dest="fast_cuda",
+      action="store_false",
+      help="Disable fused CUDA avalanche kernel (use legacy CuPy wave loop).",
+  )
+  parser.add_argument(
+      "--store-failed-ij",
+      action="store_true",
+      default=False,
+      help="Store per-event failed_ij (int32) rupture masks in cached catalogs.",
+  )
+  parser.add_argument(
+      "--no-progress",
+      dest="display_progress",
+      action="store_false",
+      default=True,
+      help="Disable tqdm progress bars (cleaner background logs).",
   )
   parser.add_argument(
       "--force",
@@ -826,6 +960,15 @@ def _parser():
 
 def main(argv=None):
   args = _parser().parse_args(argv)
+  if args.alpha is not None:
+    d_val = d_from_alpha(args.alpha)
+  elif args.d is not None:
+    d_val = _num(args.d)
+  else:
+    d_val = DEFAULTS["d"]
+  use_fast_cuda = (
+      (args.device == "cuda") if args.fast_cuda is None else bool(args.fast_cuda)
+  )
   params = build_params(
       n=args.n,
       n_events=args.n_events,
@@ -836,15 +979,19 @@ def main(argv=None):
       delta_th=args.delta_th,
       f_s=args.f_s,
       v_plate=args.v_plate,
-      d=args.d,
+      d=d_val,
   )
   alpha, loading = weiss_loading(params["d"], params["v_plate"])
+  k_val = 4.0 * params["d"] / (1.0 - params["d"])
+  t_e = params["omega0"] * params["theta"] / loading
   print(
-      f"n={params['n']} d={params['d']:.6g} alpha={alpha:.6f} "
-      f"loading_rate={loading:.6g} theta={params['theta']:.6g} "
+      f"n={params['n']} d={params['d']:.6g} alpha={alpha:.6f} k={k_val:.6g} "
+      f"loading_rate={loading:.6g} theta={params['theta']:.6g} Te={t_e:.3e} "
       f"omega0={params['omega0']:.6g} delta_th={params['delta_th']} "
       f"seed={params['seed']} device={args.device} "
-      f"checkpoint_every={args.checkpoint_every}"
+      f"fast_cuda={use_fast_cuda} store_failed_ij={args.store_failed_ij} "
+      f"checkpoint_every={args.checkpoint_every}",
+      flush=True,
   )
   run_and_cache(
       params,
@@ -852,6 +999,9 @@ def main(argv=None):
       checkpoint_every=args.checkpoint_every,
       resume=args.resume,
       device=args.device,
+      display_progress=args.display_progress,
+      store_failed_ij=args.store_failed_ij,
+      fast_cuda=use_fast_cuda,
   )
   return 0
 

@@ -725,6 +725,61 @@ class TestAftershockSliceCorrelation(unittest.TestCase):
     self.assertEqual(r_e.size, 0)
     self.assertEqual(c_e.size, 0)
 
+  def test_epicenter_correlation_integral_c2(self):
+    from ofc.utils import statistics_utils as su
+
+    # Two points distance 5 apart: C2 jumps from 0 to 1 at r = 5.
+    x = np.array([0.0, 5.0])
+    y = np.array([0.0, 0.0])
+    radii = np.array([0.0, 4.9, 5.0, 10.0])
+    _, c2 = su.epicenter_correlation_integral(x, y, radii, method='pairwise')
+    np.testing.assert_allclose(c2, [0.0, 0.0, 1.0, 1.0])
+
+    # Four coincident epicenters -> every pair is close for any r > 0.
+    x0 = np.zeros(4)
+    y0 = np.zeros(4)
+    _, c2_all = su.epicenter_correlation_integral(
+        x0, y0, [0.0, 1.0], method='pairwise',
+    )
+    np.testing.assert_allclose(c2_all, [1.0, 1.0])
+
+    # Periodic wrap: (0,0) and (99,0) on n=100 are distance 1 apart.
+    xp = np.array([0.0, 99.0])
+    yp = np.array([0.0, 0.0])
+    _, c2_p = su.epicenter_correlation_integral(
+        xp, yp, [0.5, 1.0], n=100, method='pairwise',
+    )
+    np.testing.assert_allclose(c2_p, [0.0, 1.0])
+
+    # Tree and pairwise agree on a moderate random set.
+    rng = np.random.default_rng(3)
+    n = 32
+    ax = rng.uniform(0, n, size=80)
+    ay = rng.uniform(0, n, size=80)
+    radii_t = np.array([1.0, 3.0, 8.0, 15.0])
+    _, c_pair = su.epicenter_correlation_integral(
+        ax, ay, radii_t, n=n, method='pairwise',
+    )
+    _, c_tree = su.epicenter_correlation_integral(
+        ax, ay, radii_t, n=n, method='tree',
+    )
+    np.testing.assert_allclose(c_tree, c_pair, atol=1e-12)
+
+    # Window helper: centered Δt selects the expected events.
+    times = np.array([0.0, 1.0, 2.0, 5.0, 6.0])
+    xx = np.array([0.0, 1.0, 3.0, 10.0, 11.0])
+    yy = np.zeros(5)
+    out = su.correlation_integral_c2_windows(
+        times, xx, yy, delta_ts=[2.0], radii=[1.5], t_center=1.0, method='pairwise',
+    )
+    self.assertEqual(len(out), 1)
+    self.assertEqual(out[0]['n_e'], 3)  # times 0,1,2
+    # pairs within 1.5: (0,1) only; (0,2)=3 and (1,2)=2 are farther
+    np.testing.assert_allclose(out[0]['c2'], [1.0 / 3.0])
+
+    r_e, c_e = su.epicenter_correlation_integral([], [], [1.0])
+    self.assertTrue(np.isnan(c_e).all())
+
 
 class TestAvalancheProgression(unittest.TestCase):
 
@@ -1432,6 +1487,123 @@ class TestAvalancheProgression(unittest.TestCase):
     self.assertEqual(list(fig_one.frames[0].layout.updatemenus[0].buttons[1].args[0]), ['0'])
     with self.assertRaises(ValueError):
       fu.plot_avalanche_progression_plotly([], n=20, show=False)
+
+  def test_magnitude_cascade_com_distances_and_plot(self):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    from ofc.utils import figure_utils as fu
+    from ofc.utils import statistics_utils as su
+
+    rows = [
+        {
+            't': 0.0, 'm_w': 2.0, 'initiator_x': 5, 'initiator_y': 5,
+            'avalanche_size': 3,
+            'failed_ij': np.array([[5, 5], [5, 6], [6, 5]]),
+        },
+        {
+            't': 1.0, 'm_w': 0.5, 'initiator_x': 5, 'initiator_y': 6,
+            'avalanche_size': 1,
+            'failed_ij': np.array([[5, 6]]),
+        },
+        {
+            't': 2.0, 'm_w': 0.5, 'initiator_x': 10, 'initiator_y': 10,
+            'avalanche_size': 1,
+            'failed_ij': np.array([[10, 10]]),
+        },
+        {
+            't': 5.0, 'm_w': 2.5, 'initiator_x': 1, 'initiator_y': 1,
+            'avalanche_size': 1,
+            'failed_ij': np.array([[1, 1]]),
+        },
+        {
+            't': 6.0, 'm_w': 0.1, 'initiator_x': 2, 'initiator_y': 2,
+            'avalanche_size': 1,
+            'failed_ij': np.array([[2, 2]]),
+        },
+    ]
+    catalog = pd.DataFrame(rows)
+    out = su.magnitude_cascade_com_distances(catalog, n=20, ref_indices=[0])
+    np.testing.assert_array_equal(out['follower_i'], [1, 2])
+    np.testing.assert_array_equal(out['inside'], [True, False])
+    np.testing.assert_allclose(out['elapsed_time'], [1.0, 2.0])
+    np.testing.assert_allclose(out['t_escape'], [2.0])
+    np.testing.assert_allclose(out['n_escape'], [2.0])  # 2nd follower is first outside
+    cx, cy = su.rupture_center_of_mass(rows[0]['failed_ij'], n=20)
+    np.testing.assert_allclose(
+        out['r_com'][1],
+        su.periodic_distance_2d(cx, cy, 10, 10, n=20),
+    )
+    self.assertIn('r_com_norm', out)
+    self.assertIn('ref_area', out)
+    np.testing.assert_allclose(out['ref_area'], [3.0, 3.0])
+    np.testing.assert_allclose(out['r_com_norm'], out['r_com'] / np.sqrt(3.0))
+
+    m_c, t_med, t_lo, t_hi, counts = su.binned_escape_time_vs_magnitude(
+        out['escape_ref_m'], out['t_escape'], m_bins=[1.5, 2.5], min_count=1,
+    )
+    np.testing.assert_allclose(m_c, [2.0])
+    np.testing.assert_allclose(t_med, [2.0])
+    self.assertEqual(counts.tolist(), [1])
+
+    fig = fu.plot_magnitude_cascade_escape(
+        out, omega0=1e13, m_bins=[0.0, 1.0, 2.0, 3.0], show=False,
+    )
+    try:
+        self.assertGreaterEqual(len(fig.axes), 2)
+        # Trajectory panels (all but the escape-time summary) share limits.
+        traj_axes = [
+            ax for ax in fig.axes
+            if ax.get_visible() and r'$r_{\mathrm{CoM}}$' in (ax.get_ylabel() or '')
+        ]
+        self.assertGreaterEqual(len(traj_axes), 1)
+        xlim0 = traj_axes[0].get_xlim()
+        ylim0 = traj_axes[0].get_ylim()
+        for ax in traj_axes[1:]:
+          np.testing.assert_allclose(ax.get_xlim(), xlim0)
+          np.testing.assert_allclose(ax.get_ylim(), ylim0)
+        fig.canvas.draw()
+    finally:
+      plt.close(fig)
+
+    fig_h = fu.plot_magnitude_cascade_escape(
+        out, omega0=1e13, m_bins=[0.0, 1.0, 2.0, 3.0], style='hist2d', show=False,
+    )
+    try:
+      self.assertGreaterEqual(len(fig_h.axes), 2)
+      fig_h.canvas.draw()
+    finally:
+      plt.close(fig_h)
+
+    empty = su.magnitude_cascade_com_distances(catalog, n=20, min_m=9.0)
+    self.assertEqual(empty['r_com'].size, 0)
+
+    end_i, has_term = su.magnitude_cascade_end_index(
+        catalog['m_w'].to_numpy(), 0, include_terminator=True,
+    )
+    self.assertTrue(has_term)
+    self.assertEqual(end_i, 3)
+
+    # Region-sample figure: main through terminator inclusive + escape scatter.
+    cascade_mini = su.magnitude_cascade_com_distances(
+        catalog, n=20, ref_indices=[0], include_terminator=False,
+    )
+    fig_s = fu.plot_magnitude_cascade_sample(
+        catalog,
+        0,
+        n=20,
+        omega0=1e13,
+        highlight_follower_i=2,
+        cascade=cascade_mini,
+        m_lo=1.5,
+        m_hi=2.5,
+        show=False,
+    )
+    try:
+      self.assertGreaterEqual(len(fig_s.axes), 4)
+      fig_s.canvas.draw()
+    finally:
+      plt.close(fig_s)
 
   def test_aftershock_mainshock_border_metrics_and_plot(self):
     import matplotlib
