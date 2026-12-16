@@ -96,8 +96,10 @@ class ReleaseRecord:
   wave_index: int  # 1-based
   stress_at_release: float
   threshold_at_release: float
-  amount_released: float
+  amount_released: float  # measured: value passed to redistribution
   cause: str
+  # Site stress immediately after reset, before same-wave redistribution.
+  post_failure_stress: float = 0.0
 
 
 @dataclass
@@ -392,6 +394,14 @@ class BaseGrid:
     self.instrument = bool(instrument)
     self.event_log: list[EventInstrumentation] = []
     self._current_event: Optional[EventInstrumentation] = None
+    # Test-only: callable(indices_Nx2) -> permuted indices; None = natural order.
+    self._wave_order_permutation = None
+    # O(1) mean-stress tracker (Weiss Fmoy); exact check every K events.
+    self.mean_stress_check_every = 1000
+    self._mean_stress_events = 0
+    self._tracked_mean = 0.0
+    self.mean0 = 0.0
+    self.init_stress_mode = None
     self._initialize_grid()
     self.observables = []
     self._create_cache()
@@ -416,6 +426,7 @@ class BaseGrid:
             'distribution': 'U[0, 1) on full lattice; open BC then zeroed',
         },
     }
+    self._reset_mean_stress_tracker()
 
   @property
   def conventions(self) -> ModelConventions:
@@ -473,6 +484,7 @@ class BaseGrid:
       threshold: float,
       amount: float,
       cause: str,
+      post_failure_stress: float = 0.0,
   ) -> None:
     ev = self._current_event
     if ev is None:
@@ -485,6 +497,7 @@ class BaseGrid:
             threshold_at_release=float(threshold),
             amount_released=float(amount),
             cause=str(cause),
+            post_failure_stress=float(post_failure_stress),
         )
     )
 
@@ -523,6 +536,71 @@ class BaseGrid:
     ev.sum_tau_after_cascade = self._instr_sum_interior()
     self.event_log.append(ev)
     self._current_event = None
+
+  def _reset_mean_stress_tracker(self) -> None:
+    """Set mean0 / tracked mean from the current interior grid."""
+    self.mean0 = float(np.mean(self.to_numpy(self._inside(self.grid))))
+    self._tracked_mean = float(self.mean0)
+    self._mean_stress_events = 0
+    self.grid_definitions['mean0'] = self.mean0
+
+  def _apply_wave_order(self, indices):
+    """Optionally permute failing-site order within a wave (test hook)."""
+    perm = getattr(self, '_wave_order_permutation', None)
+    if perm is None:
+      return indices
+    out = perm(indices)
+    return out
+
+  def advance_loading(self, dt: float) -> float:
+    """Test-only: apply the drive's uniform loading for ``dt`` without an event.
+
+    Uses ``loading_rate`` when present, else ``increment``. Does not topple,
+    select an initiator, or append observables. Returns the per-site Δτ.
+    """
+    dt = float(dt)
+    if dt < 0:
+      raise ValueError('advance_loading dt must be >= 0')
+    rate = getattr(self, 'loading_rate', None)
+    if rate is None:
+      rate = float(self.increment)
+    d_load = float(rate) * dt
+    self.grid = self.grid + d_load
+    if not self.periodic:
+      self._clean_boundary_inplace(self.grid, 0.0)
+    self.time += dt
+    return d_load
+
+  def _budget_update_mean_stress(
+      self,
+      loading_increment: float,
+      released_stress: float,
+      injection_sum: float = 0.0,
+      boundary_loss: float = 0.0,
+  ) -> tuple[float, float]:
+    """O(1) ⟨τ⟩ update; every ``mean_stress_check_every`` events measure drift.
+
+    Returns ``(mean_stress, drift)`` where ``drift`` is NaN except on check
+    events (exact − tracked before resync).
+    """
+    area = float(self.n * self.m)
+    d = 0.0
+    if hasattr(self, 'conventions'):
+      dd = self.conventions.dissipation_d
+      d = 0.0 if dd is None else float(dd)
+    self._tracked_mean += (
+        float(loading_increment)
+        - (d / area) * float(released_stress)
+        + (float(injection_sum) - float(boundary_loss)) / area
+    )
+    self._mean_stress_events += 1
+    drift = float('nan')
+    every = int(getattr(self, 'mean_stress_check_every', 0) or 0)
+    if every > 0 and (self._mean_stress_events % every) == 0:
+      exact = float(np.mean(self.to_numpy(self._inside(self.grid))))
+      drift = exact - self._tracked_mean
+      self._tracked_mean = exact
+    return float(self._tracked_mean), float(drift)
 
   @staticmethod
   def _normalize_device(device):
@@ -865,6 +943,28 @@ class NNCoulombFrictionGrid(BaseGrid):
     dt = self._drive()
     topple_stats = self._topple()
     self.time += dt
+    loading_increment = 0.0
+    injection_sum = 0.0
+    if self._current_event is not None:
+      loading_increment = self._current_event.loading_increment
+      injection_sum = self._current_event.total_declared_injection
+    elif hasattr(self, 'loading_rate'):
+      loading_increment = float(self.loading_rate) * float(dt)
+    else:
+      loading_increment = float(self.increment) * float(dt)
+    if self.periodic:
+      mean_stress, mean_drift = self._budget_update_mean_stress(
+          loading_increment,
+          topple_stats['released_stress'],
+          injection_sum=injection_sum,
+          boundary_loss=0.0,
+      )
+    else:
+      # Open BC: boundary losses are not O(1); store the exact interior mean.
+      mean_stress = float(np.mean(self.to_numpy(self._inside(self.grid))))
+      self._tracked_mean = mean_stress
+      self._mean_stress_events += 1
+      mean_drift = float('nan')
     self._instr_end_event()
     observables = {
         'dt': dt,
@@ -879,6 +979,9 @@ class NNCoulombFrictionGrid(BaseGrid):
         'initiator_y': topple_stats['initiator_y'],
         'initiator_type': topple_stats.get('initiator_type', 'athermal'),
         'initiator_gap': topple_stats.get('initiator_gap', float('nan')),
+        'mean_stress': mean_stress,
+        'mean_stress_drift': mean_drift,
+        'injection_sum': injection_sum,
     }
     return observables
 
@@ -991,6 +1094,7 @@ class NNCoulombFrictionGrid(BaseGrid):
     number_of_iterations = 0
     initiator_x = initiator_y = -1
     log = self.instrument and self._current_event is not None
+    post_fail = float(self.conventions.post_failure_stress)
 
     active_sites = self._active_mask()
     if bool(active_sites.any()):
@@ -1002,26 +1106,31 @@ class NNCoulombFrictionGrid(BaseGrid):
 
     while bool(active_sites.any()):
       indices = xp.stack(xp.where(active_sites), axis=1)
+      indices = self._apply_wave_order(indices)
       xs = indices[:, 0]
       ys = indices[:, 1]
-      stresses = self.grid[xs, ys].copy()
+      # Measured stress at slip; this same array is passed to redistribution.
+      stress_at_release = self.grid[xs, ys].copy()
+      stresses = stress_at_release
       released_stress += float(stresses.sum())
+      self.grid[xs, ys] = post_fail
       if log:
         th_vals = self.threshold[xs, ys]
+        post_vals = self.grid[xs, ys]
         wave = number_of_iterations + 1
         for i in range(int(xs.shape[0])):
           xi, yi = int(xs[i]), int(ys[i])
-          stress_i = float(stresses[i])
+          stress_i = float(stress_at_release[i])
           th_i = float(th_vals[i])
+          amount_i = float(stresses[i])  # measured hand-off to redistribute
           if wave == 1 and (xi, yi) == (initiator_x, initiator_y):
             cause = CAUSE_ATHERMAL
           else:
             cause = CAUSE_CASCADE
-          amount = self.conventions.release_amount(stress_i, th_i, cause)
           self._instr_log_release(
-              xi, yi, wave, stress_i, th_i, amount, cause
+              xi, yi, wave, stress_i, th_i, amount_i, cause,
+              post_failure_stress=float(post_vals[i]),
           )
-      self.grid[xs, ys] = 0.0
       failed_once[xs, ys] = True
       releases[xs, ys] += 1
       self._redistribute_failed(indices, stresses)
@@ -1078,6 +1187,7 @@ class NNCoulombFrictionGrid(BaseGrid):
         'distribution': f'U[0, 1) * 0.9 * f_s (f_s={self.f_s})',
         'scale': 0.9 * self.f_s,
     }
+    self._reset_mean_stress_tracker()
 
   @property
   def conventions(self) -> ModelConventions:
@@ -1602,6 +1712,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     released_stress = 0.0
     number_of_iterations = 0
     log = self.instrument and self._current_event is not None
+    post_fail = float(self.conventions.post_failure_stress)
 
     initiator_x = self._initiator_x
     initiator_y = self._initiator_y
@@ -1614,18 +1725,23 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
 
     while bool(active_sites.any()):
       indices = xp.stack(xp.where(active_sites), axis=1)
+      indices = self._apply_wave_order(indices)
       xs = indices[:, 0]
       ys = indices[:, 1]
-      # Weiss: redistribute (1-d) τ_i using the stress at slip time.
-      stresses = self.grid[xs, ys].copy()
+      # Weiss: redistribute (1-d) τ_i; log the array handed to redistribute.
+      stress_at_release = self.grid[xs, ys].copy()
+      stresses = stress_at_release
       released_stress += float(stresses.sum())
+      self.grid[xs, ys] = post_fail
       if log:
         th_vals = self.threshold[xs, ys]
+        post_vals = self.grid[xs, ys]
         wave = number_of_iterations + 1
         for i in range(int(xs.shape[0])):
           xi, yi = int(xs[i]), int(ys[i])
-          stress_i = float(stresses[i])
+          stress_i = float(stress_at_release[i])
           th_i = float(th_vals[i])
+          amount_i = float(stresses[i])
           if wave == 1 and (xi, yi) == (initiator_x, initiator_y):
             if initiator_type == 'thermal':
               cause = CAUSE_THERMAL
@@ -1633,11 +1749,10 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
               cause = CAUSE_ATHERMAL
           else:
             cause = CAUSE_CASCADE
-          amount = self.conventions.release_amount(stress_i, th_i, cause)
           self._instr_log_release(
-              xi, yi, wave, stress_i, th_i, amount, cause
+              xi, yi, wave, stress_i, th_i, amount_i, cause,
+              post_failure_stress=float(post_vals[i]),
           )
-      self.grid[xs, ys] = 0.0
       failed_once[xs, ys] = True
       releases[xs, ys] += 1
       # Renew before redistribution so a low new threshold can
