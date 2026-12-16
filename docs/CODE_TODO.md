@@ -22,7 +22,7 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 - **Added:** 2026-12-16
 - **Updated:** 2026-12-16
 - **Goal:** Model-agnostic invariant / validation test suite (instrumentation + declared conventions, Tier 0–2 pytest, Tier 3 `validate_run.py`) that catches bookkeeping bugs without hard-coding one release rule.
-- **Context:** Spec in the session that added this item. Instrumentation (`instrument=True`, CPU-only) and `ModelConventions` live on grid classes in `ofc/grid.py`. `reconstruct_mean_stress` in `ofc/output_statistics.py` is the only allowed catalog mean-stress rebuild. Known historical bugs (thermal raise-to-τ_th; silent zero init; pair_corr omitting injection) are covered as pass/xfail against *current* declarations — do not weaken tests.
+- **Context:** Hardened after review mutations (measured release log, wave-order hook, `_make_grid` init tests, catalog `mean_stress`). Commits `1cbe253`…`049f907`. Mutation table in `docs/TESTING.md`. Do not mark done until user approves close.
 - **Acceptance:**
   - Tier 0 hand-computed toppling cases; Tier 1 exact invariants; Tier 2 stochastic (marked `slow`); Tier 3 `scripts/validate_run.py`.
   - `docs/TESTING.md` lists each property and how to run tiers.
