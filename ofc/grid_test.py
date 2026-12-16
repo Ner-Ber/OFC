@@ -501,6 +501,123 @@ class TestThermalCheckpointScript(unittest.TestCase):
     self.assertTrue(progress_b['phases']['athermal'].get('reused'))
 
 
+class TestInitStress(unittest.TestCase):
+
+  def _params(self, init_stress, *, n=32, seed=7):
+    return thermal_run.build_params(
+        n=n,
+        n_events=4,
+        transient=0,
+        seed=seed,
+        theta=1e-3,
+        omega0=1e6,
+        delta_th=0.1,
+        f_s=1.0,
+        v_plate=1.0,
+        d=0.08,
+        init_stress=init_stress,
+    )
+
+  def test_random_below_threshold_and_mean(self):
+    params = self._params('random', n=64, seed=11)
+    g = thermal_run._make_grid(params['theta'], params, device='cpu')
+    stress = g.to_numpy(g.grid)
+    th = g.to_numpy(g.threshold)
+    self.assertTrue(np.all(stress >= 0.0))
+    self.assertTrue(np.all(stress < th))
+    self.assertAlmostEqual(
+        float(stress.mean()), float(th.mean()) / 2.0, delta=0.05
+    )
+
+  def test_random_seed_reproducible(self):
+    params = self._params('random', seed=19)
+    a = thermal_run._make_grid(params['theta'], params, device='cpu')
+    b = thermal_run._make_grid(params['theta'], params, device='cpu')
+    self.assertTrue(np.array_equal(a.to_numpy(a.grid), b.to_numpy(b.grid)))
+    self.assertTrue(
+        np.array_equal(a.to_numpy(a.threshold), b.to_numpy(b.threshold))
+    )
+
+  def test_zero_matches_legacy(self):
+    params = self._params('zero', seed=3)
+    g = thermal_run._make_grid(params['theta'], params, device='cpu')
+    self.assertTrue(np.all(g.to_numpy(g.grid) == 0.0))
+
+  def test_resume_does_not_reinitialize(self):
+    import joblib
+
+    params = self._params('random', n=8, seed=5)
+    params['n_events'] = 12
+    with tempfile.TemporaryDirectory() as tmp:
+      old_root = thermal_run.CACHE_ROOT
+      thermal_run.CACHE_ROOT = Path(tmp)
+      try:
+        dest = thermal_run._ensure_run_dir(params, force=True)
+        thermal_run._run_one(
+            params['theta'],
+            params,
+            dest=dest,
+            phase='thermal',
+            checkpoint_every=4,
+            resume=False,
+            display_progress=False,
+            stop_after=4,
+        )
+        state_path = dest / 'checkpoints' / 'latest' / 'state.joblib'
+        self.assertTrue(state_path.is_file())
+        saved = joblib.load(state_path)
+        grid_before = np.array(saved['grid'], copy=True)
+        # Fresh _make_grid would redraw stress; resume must restore instead.
+        fresh = thermal_run._make_grid(
+            params['theta'], params, device='cpu'
+        )
+        self.assertFalse(
+            np.allclose(fresh.to_numpy(fresh.grid), grid_before)
+        )
+        fresh.load_resume_state(saved)
+        self.assertTrue(
+            np.array_equal(fresh.to_numpy(fresh.grid), grid_before)
+        )
+        frame, _ = thermal_run._run_one(
+            params['theta'],
+            params,
+            dest=dest,
+            phase='thermal',
+            checkpoint_every=4,
+            resume=True,
+            display_progress=False,
+        )
+        self.assertEqual(len(frame), params['n_events'])
+        progress = thermal_run._read_progress(dest)
+        self.assertEqual(
+            int(progress['phases']['thermal']['events_done']),
+            params['n_events'],
+        )
+      finally:
+        thermal_run.CACHE_ROOT = old_root
+
+  def test_digest_differs_by_init_mode(self):
+    z = self._params('zero')
+    r = self._params('random')
+    w = self._params('weiss')
+    self.assertNotEqual(
+        thermal_run.cache_dir(z).name, thermal_run.cache_dir(r).name
+    )
+    self.assertNotEqual(
+        thermal_run.cache_dir(r).name, thermal_run.cache_dir(w).name
+    )
+    self.assertNotEqual(
+        thermal_run.cache_dir(z).name, thermal_run.cache_dir(w).name
+    )
+    # Legacy params.json without the key hash like explicit zero.
+    legacy = dict(z)
+    legacy.pop('init_stress')
+    self.assertEqual(
+        thermal_run.cache_dir(legacy).name, thermal_run.cache_dir(z).name
+    )
+    self.assertEqual(thermal_run.normalize_params(legacy)['init_stress'], 'zero')
+
+
 def _cuda_available():
   if grid._cupy_module is None:
     return False
@@ -515,6 +632,30 @@ def _cuda_available():
 
 @unittest.skipUnless(_cuda_available(), 'cupy CUDA device not available')
 class TestThermalCuda(unittest.TestCase):
+
+  def test_cuda_init_stress_random(self):
+    params = thermal_run.build_params(
+        n=16,
+        n_events=2,
+        transient=0,
+        seed=4,
+        theta=1e-3,
+        omega0=1e6,
+        delta_th=0.1,
+        f_s=1.0,
+        v_plate=1.0,
+        d=0.08,
+        init_stress='random',
+    )
+    g = thermal_run._make_grid(
+        params['theta'], params, device='cuda', fast_cuda=True,
+    )
+    stress = g.to_numpy(g.grid)
+    th = g.to_numpy(g.threshold)
+    self.assertTrue(np.all(stress >= 0.0))
+    self.assertTrue(np.all(stress < th))
+    g.run(3, display_progress=False)
+    self.assertEqual(len(g.observables), 3)
 
   def test_cuda_smoke_runs(self):
     g = grid.ThermalOFCGrid(

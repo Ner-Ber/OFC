@@ -1,8 +1,10 @@
 """Run Weiss thermal and athermal OFC catalogs and cache them on disk.
 
-The cache key is the full parameter set, including ``seed``. A later run with
-the same parameters loads the cache and does not simulate again. Pass
-``--force`` to replace an existing entry. A different seed is a different key.
+The cache key is the full parameter set, including ``seed`` and ``init_stress``.
+A later run with the same parameters loads the cache and does not simulate
+again. Pass ``--force`` to replace an existing entry. A different seed or
+initial-stress mode is a different key (``init_stress=zero`` keeps the legacy
+digest so old catalogs remain addressable).
 
 Athermal catalogs (``theta = 0``) do not depend on the thermal temperature.
 They are stored once under the ``theta = 0`` parameter digest and reused by
@@ -64,7 +66,11 @@ DEFAULTS = {
     "f_s": 1.0,
     "v_plate": 1.0,
     "d": 4e-5,
+    # "random" desynchronizes sites; "zero" keeps the historical all-zero IC.
+    "init_stress": "random",
 }
+
+INIT_STRESS_MODES = ("random", "zero", "weiss")
 
 
 def _num(value):
@@ -113,6 +119,15 @@ def weiss_magnitude(moment):
   return mag
 
 
+def _validate_init_stress(init_stress):
+  mode = str(init_stress)
+  if mode not in INIT_STRESS_MODES:
+    raise ValueError(
+        f"init_stress must be one of {INIT_STRESS_MODES}, got {init_stress!r}"
+    )
+  return mode
+
+
 def build_params(
     n,
     n_events,
@@ -124,8 +139,11 @@ def build_params(
     f_s,
     v_plate,
     d,
+    init_stress=None,
 ):
   """Parameters that define one cached thermal catalog (plus shared athermal)."""
+  if init_stress is None:
+    init_stress = DEFAULTS["init_stress"]
   return {
       "model": MODEL_ID,
       "n": int(n),
@@ -139,10 +157,38 @@ def build_params(
       "f_s": _num(f_s),
       "v_plate": _num(v_plate),
       "d": _num(d),
+      "init_stress": _validate_init_stress(init_stress),
       "periodic": True,
       "boundary_size": 0,
       "anneal_thresholds": True,
   }
+
+
+def normalize_params(params):
+  """Fill historical defaults so old caches compare and index cleanly.
+
+  Catalogs written before ``init_stress`` existed used a zeroed lattice; missing
+  keys are therefore labelled ``"zero"`` (not the new ``"random"`` default).
+  """
+  out = dict(params)
+  if "init_stress" not in out:
+    out["init_stress"] = "zero"
+  else:
+    out["init_stress"] = _validate_init_stress(out["init_stress"])
+  return out
+
+
+def params_for_digest(params):
+  """Parameter dict used for the cache digest.
+
+  Historical digests omitted ``init_stress`` because every run was zero-initialized.
+  Keeping that omission for ``init_stress="zero"`` preserves old cache paths;
+  ``"random"`` / ``"weiss"`` remain in the digest so they never collide with them.
+  """
+  out = normalize_params(params)
+  if out["init_stress"] == "zero":
+    out = {key: value for key, value in out.items() if key != "init_stress"}
+  return out
 
 
 def athermal_params(params):
@@ -157,7 +203,7 @@ def _params_without_theta(params):
 
 
 def canonical_json(params):
-  return json.dumps(params, sort_keys=True, separators=(",", ":"))
+  return json.dumps(params_for_digest(params), sort_keys=True, separators=(",", ":"))
 
 
 def cache_dir(params):
@@ -183,7 +229,7 @@ def _link_or_copy(src, dest):
 
 def find_athermal_path(params):
   """Return a finished ``athermal.joblib`` reusable for these non-θ parameters."""
-  want = _params_without_theta(params)
+  want = _params_without_theta(params_for_digest(params))
   shared = athermal_cache_dir(params) / "athermal.joblib"
   if shared.is_file():
     return shared
@@ -203,7 +249,7 @@ def find_athermal_path(params):
       saved = json.loads(params_path.read_text())
     except json.JSONDecodeError:
       continue
-    if _params_without_theta(saved) == want:
+    if _params_without_theta(params_for_digest(saved)) == want:
       return ath_path
   return None
 
@@ -213,7 +259,9 @@ def _materialize_shared_athermal(params, source_path):
   shared_dir = athermal_cache_dir(params)
   shared_ath = shared_dir / "athermal.joblib"
   shared_dir.mkdir(parents=True, exist_ok=True)
-  _write_json_atomic(shared_dir / "params.json", athermal_params(params))
+  _write_json_atomic(
+      shared_dir / "params.json", normalize_params(athermal_params(params))
+  )
   if source_path.resolve() != shared_ath.resolve():
     _link_or_copy(source_path, shared_ath)
   return shared_ath
@@ -243,6 +291,7 @@ def partial_exists(params):
 
 def argv_from_params(params):
   """CLI args that rebuild this parameter set."""
+  params = normalize_params(params)
   return [
       "--n", str(params["n"]),
       "--n-events", str(params["n_events"]),
@@ -254,6 +303,7 @@ def argv_from_params(params):
       "--f-s", repr(params["f_s"]),
       "--v-plate", repr(params["v_plate"]),
       "--d", repr(params["d"]),
+      "--init-stress", str(params["init_stress"]),
   ]
 
 
@@ -306,7 +356,7 @@ def _ensure_run_dir(params, force=False):
     if canonical_json(saved) != canonical_json(params):
       raise RuntimeError(f"Cache parameter mismatch in {dest}")
   else:
-    _write_json_atomic(params_path, params)
+    _write_json_atomic(params_path, normalize_params(params))
   return dest
 
 
@@ -457,6 +507,36 @@ def load_partial_catalogs(params):
   return thermal, athermal, progress
 
 
+def apply_init_stress(grid, params):
+  """Set the pre-t=0 stress (and thresholds for ``weiss``) from ``init_stress``.
+
+  Uses ``grid.rng`` so the draw is reproducible from ``params['seed']``.
+  """
+  params = normalize_params(params)
+  mode = params["init_stress"]
+  if mode == "zero":
+    grid.grid[:] = 0.0
+    return grid
+  if mode == "random":
+    # Independent U[0, τ_th,i) so Gaussian thresholds never start supercritical.
+    th = grid.to_numpy(grid.threshold)
+    stress = grid.rng.random(th.shape) * th
+    grid.grid = grid.to_device(stress)
+    return grid
+  if mode == "weiss":
+    # Zenodo 15782372: F ~ U[0,1), τ_th = 1 + δ_th·U[0,1); topple above threshold.
+    shape = tuple(int(s) for s in grid.grid.shape)
+    delta_th = float(params["delta_th"])
+    thresholds = 1.0 + delta_th * grid.rng.random(shape)
+    stress = grid.rng.random(shape)
+    grid.threshold = grid.to_device(thresholds)
+    grid.grid = grid.to_device(stress)
+    if bool(grid._active_mask().any()):
+      grid._topple()
+    return grid
+  raise ValueError(f"unknown init_stress {mode!r}")
+
+
 def _make_grid(
     theta,
     params,
@@ -464,6 +544,7 @@ def _make_grid(
     store_failed_ij=False,
     fast_cuda=False,
 ):
+  params = normalize_params(params)
   alpha, loading = weiss_loading(params["d"], params["v_plate"])
   grid = ThermalOFCGrid(
       theta=float(theta),
@@ -484,7 +565,7 @@ def _make_grid(
       store_failed_ij=store_failed_ij,
       fast_cuda=fast_cuda,
   )
-  grid.grid[:] = 0.0
+  apply_init_stress(grid, params)
   return grid
 
 
@@ -672,7 +753,7 @@ def _run_one(
 def save_catalogs(params, thermal, athermal):
   dest = cache_dir(params)
   dest.mkdir(parents=True, exist_ok=True)
-  _write_json_atomic(dest / "params.json", params)
+  _write_json_atomic(dest / "params.json", normalize_params(params))
   th_path = dest / "thermal.joblib"
   if not th_path.is_file():
     joblib.dump(thermal, th_path)
@@ -895,6 +976,15 @@ def _parser():
       help="Sharing parameter alpha = (1 - d) / 4 (mutually exclusive with --d).",
   )
   parser.add_argument(
+      "--init-stress",
+      choices=INIT_STRESS_MODES,
+      default=DEFAULTS["init_stress"],
+      help=(
+          "Initial stress field: random U[0, τ_th) (default), zero (legacy), "
+          "or weiss (Zenodo U[0,1) with τ_th=1+δ_th·U[0,1))."
+      ),
+  )
+  parser.add_argument(
       "--checkpoint-every",
       type=int,
       default=CHECKPOINT_EVERY_DEFAULT,
@@ -980,6 +1070,7 @@ def main(argv=None):
       f_s=args.f_s,
       v_plate=args.v_plate,
       d=d_val,
+      init_stress=args.init_stress,
   )
   alpha, loading = weiss_loading(params["d"], params["v_plate"])
   k_val = 4.0 * params["d"] / (1.0 - params["d"])
@@ -988,7 +1079,8 @@ def main(argv=None):
       f"n={params['n']} d={params['d']:.6g} alpha={alpha:.6f} k={k_val:.6g} "
       f"loading_rate={loading:.6g} theta={params['theta']:.6g} Te={t_e:.3e} "
       f"omega0={params['omega0']:.6g} delta_th={params['delta_th']} "
-      f"seed={params['seed']} device={args.device} "
+      f"init_stress={params['init_stress']} seed={params['seed']} "
+      f"device={args.device} "
       f"fast_cuda={use_fast_cuda} store_failed_ij={args.store_failed_ij} "
       f"checkpoint_every={args.checkpoint_every}",
       flush=True,
