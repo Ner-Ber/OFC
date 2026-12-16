@@ -379,8 +379,15 @@ class BaseGrid:
       self.threshold = self.to_device(np.array(state['threshold'], copy=True))
     self.time = float(state['time'])
     self.rng.bit_generator.state = copy.deepcopy(state['rng_state'])
-    self._pending_initiator = state.get('pending_initiator')
-    self._pending_single_wave0 = False
+    pending = state.get('pending_initiator')
+    if hasattr(self, '_set_initiator'):
+      if pending is not None:
+        gap = float(pending[3]) if len(pending) > 3 else float('nan')
+        self._set_initiator(pending[0], pending[1], pending[2], gap)
+      else:
+        self._clear_initiator()
+    else:
+      self._pending_initiator = pending
     self._alpha_field = None
     self._cuda_fast = None
 
@@ -845,9 +852,9 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     self.delta_th = float(delta_th)
     self.fast_cuda = bool(fast_cuda)
     self._cuda_fast = None
-    self._pending_single_wave0 = False
     self._failed_sites_last = None
     self._last_failed_ij = np.zeros((0, 2), dtype=int)
+    self._clear_initiator()
     if self.anneal_thresholds:
       self.threshold = self._sample_thresholds(self.threshold.shape)
       if not self.periodic:
@@ -962,25 +969,49 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     # Gap at race time (before this step's loading); sets f=ω0 e^{-x/θ}.
     initiator_gap = float(gaps[xi, yi])
     d_load = self.loading_rate * dt
-    if (
-        initiator_type == 'thermal'
-        and self.periodic
-        and self.loading_rate > 0
-        and np.isfinite(dt_ath)
-    ):
-      margin = (dt_ath - dt_th) * self.loading_rate
-      self._pending_single_wave0 = margin > 1e-12 * max(1.0, abs(self.f_s))
-    else:
-      self._pending_single_wave0 = False
     self.grid += d_load
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
-    if initiator_type == 'thermal':
-      self.grid[xi, yi] = self.xp.maximum(
-          self.grid[xi, yi], self.threshold[xi, yi]
-      )
-    self._pending_initiator = (xi, yi, initiator_type, initiator_gap)
+    # Selection is done here. Do not raise thermal τ to τ_th: Weiss
+    # redistributes (1 − d) τ_i at slip. Wave 0 fails this site via
+    # ``_fail_mask_wave0`` even when still sub-threshold.
+    self._set_initiator(xi, yi, initiator_type, initiator_gap)
     return dt
+
+  def _set_initiator(self, x, y, initiator_type, gap):
+    """Record the site selected by ``_drive`` (also checkpointed)."""
+    self._initiator_x = int(x)
+    self._initiator_y = int(y)
+    self._initiator_type = str(initiator_type)
+    self._initiator_gap = float(gap)
+    self._pending_initiator = (
+        self._initiator_x,
+        self._initiator_y,
+        self._initiator_type,
+        self._initiator_gap,
+    )
+
+  def _clear_initiator(self):
+    self._initiator_x = -1
+    self._initiator_y = -1
+    self._initiator_type = 'athermal'
+    self._initiator_gap = float('nan')
+    self._pending_initiator = None
+
+  def _fail_mask_wave0(self):
+    """Wave-0 failures: selected initiator ∪ sites already at/above threshold.
+
+    ``_drive`` chooses the initiator (thermal or athermal). Athermal loading
+    puts that site on the ordinary supercritical mask; a thermal initiator can
+    still be sub-threshold, so it is added explicitly. Any other sites that
+    reached threshold (e.g. gap ties) stay in the mask.
+    """
+    active = self._active_mask()
+    x, y = self._initiator_x, self._initiator_y
+    if x >= 0 and not bool(active[x, y]):
+      active = active.copy()
+      active[x, y] = True
+    return active
 
   def _update_step(self):
     observables = super()._update_step()
@@ -1080,32 +1111,21 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     n0, n1 = int(self.grid.shape[0]), int(self.grid.shape[1])
     state = self._ensure_cuda_fast_state()
 
-    pending = getattr(self, '_pending_initiator', None)
-    single_wave0 = bool(getattr(self, '_pending_single_wave0', False))
-    self._pending_single_wave0 = False
-    initiator_gap = float('nan')
-    if pending is not None:
-      initiator_x, initiator_y, initiator_type = pending[0], pending[1], pending[2]
-      if len(pending) > 3:
-        initiator_gap = float(pending[3])
-    else:
-      initiator_x = initiator_y = -1
-      initiator_type = 'athermal'
-
-    if single_wave0 and initiator_x >= 0:
-      state['q_cur'][0] = np.int32(initiator_x * n1 + initiator_y)
-      init_count = 1
-    else:
-      init_flat = xp.flatnonzero(self._active_mask())
-      init_count = int(init_flat.size)
-      if init_count > 0:
-        state['q_cur'][:init_count] = init_flat.astype(xp.int32, copy=False)
-        if initiator_x < 0:
-          first_flat = int(init_flat[0])
-          initiator_x, initiator_y = divmod(first_flat, n1)
+    initiator_x = self._initiator_x
+    initiator_y = self._initiator_y
+    initiator_type = self._initiator_type
+    initiator_gap = self._initiator_gap
+    active0 = self._fail_mask_wave0()
+    init_flat = xp.flatnonzero(active0)
+    init_count = int(init_flat.size)
+    if init_count > 0:
+      state['q_cur'][:init_count] = init_flat.astype(xp.int32, copy=False)
+      if initiator_x < 0:
+        first_flat = int(init_flat[0])
+        initiator_x, initiator_y = divmod(first_flat, n1)
 
     if init_count == 0:
-      self._pending_initiator = None
+      self._clear_initiator()
       failed_ij = np.zeros(
           (0, 2), dtype=np.int32 if self.store_failed_ij else int
       )
@@ -1182,7 +1202,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       cur_buf_id = int(sc[5])
 
     state['pool_pos'] = pool_pos
-    self._pending_initiator = None
+    self._clear_initiator()
 
     if self.store_failed_ij:
       if failed_count > 0:
@@ -1218,18 +1238,11 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     released_stress = 0.0
     number_of_iterations = 0
 
-    pending = getattr(self, '_pending_initiator', None)
-    self._pending_single_wave0 = False
-    initiator_gap = float('nan')
-    if pending is not None:
-      initiator_x, initiator_y, initiator_type = pending[0], pending[1], pending[2]
-      if len(pending) > 3:
-        initiator_gap = float(pending[3])
-    else:
-      initiator_x = initiator_y = -1
-      initiator_type = 'athermal'
-
-    active_sites = self._active_mask()
+    initiator_x = self._initiator_x
+    initiator_y = self._initiator_y
+    initiator_type = self._initiator_type
+    initiator_gap = self._initiator_gap
+    active_sites = self._fail_mask_wave0()
     if initiator_x < 0 and bool(active_sites.any()):
       first = xp.stack(xp.where(active_sites), axis=1)[0]
       initiator_x, initiator_y = int(first[0]), int(first[1])
@@ -1238,6 +1251,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       indices = xp.stack(xp.where(active_sites), axis=1)
       xs = indices[:, 0]
       ys = indices[:, 1]
+      # Weiss: redistribute (1-d) τ_i using the stress at slip time.
       stresses = self.grid[xs, ys].copy()
       released_stress += float(stresses.sum())
       self.grid[xs, ys] = 0.0
@@ -1259,7 +1273,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     ):
       self.redistributor.maybe_update(self.rng)
 
-    self._pending_initiator = None
+    self._clear_initiator()
     avalanche_size, number_of_releases, failed_ij = self._summarize_failures(
         failed_once, releases
     )
@@ -1309,19 +1323,11 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     released_stress = 0.0
     number_of_iterations = 0
 
-    pending = getattr(self, '_pending_initiator', None)
-    initiator_gap = float('nan')
-    if pending is not None:
-      initiator_x, initiator_y, initiator_type = (
-          pending[0], pending[1], pending[2]
-      )
-      if len(pending) > 3:
-        initiator_gap = float(pending[3])
-    else:
-      initiator_x = initiator_y = -1
-      initiator_type = 'athermal'
-
-    active_sites = self._active_mask()
+    initiator_x = self._initiator_x
+    initiator_y = self._initiator_y
+    initiator_type = self._initiator_type
+    initiator_gap = self._initiator_gap
+    active_sites = self._fail_mask_wave0()
     if initiator_x < 0 and bool(active_sites.any()):
       first = xp.stack(xp.where(active_sites), axis=1)[0]
       initiator_x, initiator_y = int(first[0]), int(first[1])
@@ -1368,7 +1374,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     ):
       self.redistributor.maybe_update(self.rng)
 
-    self._pending_initiator = None
+    self._clear_initiator()
     avalanche_size, number_of_releases, failed_ij = self._summarize_failures(
         failed_once, releases
     )
@@ -1386,14 +1392,10 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       post_state = self.export_resume_state()
       try:
         dt_next = self._drive()
-        npend = getattr(self, '_pending_initiator', None)
-        if npend is not None:
-          nix, niy, ntype = int(npend[0]), int(npend[1]), str(npend[2])
-          ngap = float(npend[3]) if len(npend) > 3 else float('nan')
-        else:
-          nix = niy = -1
-          ntype = 'athermal'
-          ngap = float('nan')
+        nix = self._initiator_x
+        niy = self._initiator_y
+        ntype = self._initiator_type
+        ngap = self._initiator_gap
         stress_next_full = self.to_numpy(self.grid).copy()
         next_info = {
             'initiator_x': nix,

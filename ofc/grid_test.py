@@ -295,6 +295,183 @@ class TestThermalOFC(unittest.TestCase):
     self.assertEqual(obs['avalanche_size'], 1)
     self.assertEqual(obs['failed_ij'].tolist(), [[1, 1]])
 
+  def test_thermal_redistributes_tau_i_not_threshold(self):
+    """Weiss: slip redistributes (1-d)τ_i; thermal τ_i can be ≪ τ_th."""
+    alpha = 0.2
+    tau_i = 0.7
+    tau_th = 1.0
+    g = grid.ThermalOFCGrid(
+        theta=1.0,
+        omega0=1.0,
+        loading_rate=0.0,
+        f_s=tau_th,
+        increment=0.0,
+        alpha=alpha,
+        n=3,
+        m=3,
+        boundary_size=0,
+        periodic=True,
+        store_every=None,
+        seed=0,
+        anneal_thresholds=False,
+    )
+    g.grid[:] = 0.0
+    g.threshold[:] = tau_th
+    g.grid[1, 1] = tau_i
+    # Sub-threshold thermal initiator; must topple without raising to τ_th.
+    self.assertLess(float(g.grid[1, 1]), float(g.threshold[1, 1]))
+    g._set_initiator(1, 1, 'thermal', tau_th - tau_i)
+    before = g.to_numpy(g.grid).copy()
+    stats = g._topple()
+    after = g.to_numpy(g.grid)
+
+    self.assertEqual(stats['initiator_type'], 'thermal')
+    self.assertEqual(stats['avalanche_size'], 1)
+    self.assertAlmostEqual(stats['released_stress'], tau_i, places=12)
+    self.assertEqual(float(after[1, 1]), 0.0)
+    share = alpha * tau_i
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+      x, y = (1 + dx) % 3, (1 + dy) % 3
+      self.assertAlmostEqual(
+          float(after[x, y]), float(before[x, y]) + share, places=12
+      )
+    # Must not have redistributed α·τ_th.
+    wrong_share = alpha * tau_th
+    self.assertFalse(
+        np.allclose(
+            [float(after[(1 + dx) % 3, (1 + dy) % 3]) for dx, dy in
+             ((0, 1), (0, -1), (1, 0), (-1, 0))],
+            [wrong_share] * 4,
+        )
+    )
+
+  def test_athermal_redistributes_tau_i_equals_threshold(self):
+    """Athermal initiation: τ_i = τ_th at slip, so α·τ_i = α·τ_th."""
+    alpha = 0.2
+    tau_th = 1.0
+    g = grid.ThermalOFCGrid(
+        theta=0.0,
+        omega0=1.0,
+        loading_rate=0.0,
+        f_s=tau_th,
+        increment=0.0,
+        alpha=alpha,
+        n=3,
+        m=3,
+        boundary_size=0,
+        periodic=True,
+        store_every=None,
+        seed=0,
+        anneal_thresholds=False,
+    )
+    g.grid[:] = 0.0
+    g.threshold[:] = tau_th
+    g.grid[1, 1] = tau_th
+    g._set_initiator(1, 1, 'athermal', 0.0)
+    stats = g._topple()
+    after = g.to_numpy(g.grid)
+    self.assertAlmostEqual(stats['released_stress'], tau_th, places=12)
+    share = alpha * tau_th
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+      x, y = (1 + dx) % 3, (1 + dy) % 3
+      self.assertAlmostEqual(float(after[x, y]), share, places=12)
+
+  def test_drive_does_not_raise_thermal_initiator_to_threshold(self):
+    """_drive must leave thermal τ_i intact for Weiss redistribution."""
+    g = grid.ThermalOFCGrid(
+        theta=0.05,
+        omega0=1e6,
+        loading_rate=0.01,
+        f_s=1.0,
+        increment=0.01,
+        alpha=0.2,
+        n=2,
+        m=2,
+        boundary_size=0,
+        periodic=True,
+        store_every=None,
+        seed=0,
+        anneal_thresholds=False,
+    )
+    g.grid[:] = np.array([[0.5, 0.1], [0.1, 0.1]], dtype=float)
+    g.threshold[:] = 1.0
+
+    class _Rng:
+      def random(self):
+        return 0.5
+
+      def choice(self, n, p=None):
+        return 0  # site (0, 0)
+
+    g.rng = _Rng()
+    dt_ath, _, _ = g._athermal_dt_and_site()
+    dt_th, x_th, y_th = g._thermal_dt_and_site()
+    self.assertLess(dt_th, dt_ath)
+    self.assertEqual((x_th, y_th), (0, 0))
+    tau_before = float(g.grid[0, 0])
+    dt = g._drive()
+    tau_after = float(g.grid[0, 0])
+    th = float(g.threshold[0, 0])
+    self.assertEqual(g._initiator_type, 'thermal')
+    self.assertEqual((g._initiator_x, g._initiator_y), (0, 0))
+    self.assertLess(tau_after, th)
+    self.assertAlmostEqual(dt, dt_th, places=10)
+    self.assertAlmostEqual(
+        tau_after, tau_before + g.loading_rate * dt, places=10
+    )
+
+  def test_update_step_thermal_moment_uses_tau_i(self):
+    """Full step: thermal M0 / neighbor kick use τ_i, not τ_th."""
+    alpha = 0.2
+    g = grid.ThermalOFCGrid(
+        theta=0.05,
+        omega0=1e6,
+        loading_rate=0.01,
+        f_s=1.0,
+        increment=0.01,
+        alpha=alpha,
+        n=3,
+        m=3,
+        boundary_size=0,
+        periodic=True,
+        store_every=None,
+        seed=0,
+        anneal_thresholds=False,
+    )
+    g.grid[:] = 0.05
+    g.grid[1, 1] = 0.55
+    g.threshold[:] = 1.0
+
+    class _Rng:
+      def random(self):
+        return 0.5
+
+      def choice(self, n, p=None):
+        return int(np.argmax(np.asarray(p)))
+
+    g.rng = _Rng()
+    tau_pre = float(g.grid[1, 1])
+    dt_th, x_th, y_th = g._thermal_dt_and_site()
+    dt_ath, _, _ = g._athermal_dt_and_site()
+    self.assertLess(dt_th, dt_ath)
+    self.assertEqual((x_th, y_th), (1, 1))
+    tau_at_slip = tau_pre + g.loading_rate * dt_th
+    self.assertLess(tau_at_slip, 1.0)
+    # Replay the same RNG draws inside _update_step.
+    g.rng = _Rng()
+    obs = g._update_step()
+    self.assertEqual(obs['initiator_type'], 'thermal')
+    self.assertEqual(obs['avalanche_size'], 1)
+    self.assertAlmostEqual(obs['released_stress'], tau_at_slip, places=10)
+    after = g.to_numpy(g.grid)
+    share = alpha * tau_at_slip
+    bg = 0.05 + g.loading_rate * dt_th
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+      x, y = (1 + dx) % 3, (1 + dy) % 3
+      self.assertAlmostEqual(float(after[x, y]), bg + share, places=10)
+    # Contrasts with the old bug (redistributing α·τ_th).
+    self.assertFalse(np.isclose(obs['released_stress'], 1.0))
+
   def test_annealed_waiting_times_nonnegative(self):
     d = 0.05
     loading = 4.0 * d / (1.0 - d)
@@ -656,6 +833,38 @@ class TestThermalCuda(unittest.TestCase):
     self.assertTrue(np.all(stress < th))
     g.run(3, display_progress=False)
     self.assertEqual(len(g.observables), 3)
+
+  def test_cuda_thermal_redistributes_tau_i(self):
+    alpha = 0.2
+    tau_i = 0.65
+    g = grid.ThermalOFCGrid(
+        theta=1.0,
+        omega0=1.0,
+        loading_rate=0.0,
+        f_s=1.0,
+        increment=0.0,
+        alpha=alpha,
+        n=8,
+        m=8,
+        boundary_size=0,
+        periodic=True,
+        store_every=None,
+        seed=0,
+        device='cuda',
+        fast_cuda=True,
+        anneal_thresholds=False,
+    )
+    g.grid[:] = 0.0
+    g.threshold[:] = 1.0
+    g.grid[3, 4] = tau_i
+    g._set_initiator(3, 4, 'thermal', 1.0 - tau_i)
+    stats = g._topple()
+    after = g.to_numpy(g.grid)
+    self.assertEqual(stats['initiator_type'], 'thermal')
+    self.assertAlmostEqual(stats['released_stress'], tau_i, places=10)
+    share = alpha * tau_i
+    for dx, dy in ((0, 1), (0, -1), (1, 0), (-1, 0)):
+      self.assertAlmostEqual(float(after[3 + dx, (4 + dy) % 8]), share, places=10)
 
   def test_cuda_smoke_runs(self):
     g = grid.ThermalOFCGrid(
