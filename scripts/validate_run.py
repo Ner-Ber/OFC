@@ -116,10 +116,12 @@ def check_steady_state_balance(frame, params, i_start: int) -> dict:
 
 
 def check_run_length(frame, params, plateau: dict) -> dict:
+  """T_run and plateau t_start measured from simulation t=0."""
   kv = _kv(params)
   t_load = 1.0 / kv if kv > 0 else float('inf')
   t = frame['t'].to_numpy(dtype=float)
-  t_run = float(t[-1] - t[0]) if t.size else 0.0
+  t_run = float(t[-1]) if t.size else 0.0  # from t=0
+  t_first_event = float(t[0]) if t.size else float('nan')
   t_start = float(plateau.get('t_start', np.nan))
   success = bool(plateau.get('success', False))
   warn = (t_run < 2 * t_load) or (
@@ -130,12 +132,43 @@ def check_run_length(frame, params, plateau: dict) -> dict:
       'status': _status(ok, warn and ok),
       'T_run': t_run,
       't_start': t_start,
+      't_first_event': t_first_event,
       't_load': t_load,
       'T_run_over_t_load': t_run / t_load if t_load < np.inf else None,
       't_start_over_t_load': (
           t_start / t_load if (t_load < np.inf and np.isfinite(t_start)) else None
       ),
+      't_first_event_over_t_load': (
+          t_first_event / t_load
+          if (t_load < np.inf and np.isfinite(t_first_event))
+          else None
+      ),
       'plateau_found': success,
+  }
+
+
+def check_mean_stress_agreement(frame, reconstructed: np.ndarray) -> dict:
+  """Recorded mean_stress vs reconstruct_mean_stress (rel 1e-9)."""
+  if 'mean_stress' not in frame.columns:
+    return {
+        'status': 'WARN',
+        'message': 'budget not verifiable (no mean_stress column)',
+    }
+  recorded = frame['mean_stress'].to_numpy(dtype=float)
+  recon = np.asarray(reconstructed, dtype=float)
+  if recorded.size != recon.size:
+    return {
+        'status': 'FAIL',
+        'message': f'length mismatch recorded={recorded.size} recon={recon.size}',
+    }
+  denom = np.maximum(np.abs(recorded), 1e-30)
+  rel = np.abs(recorded - recon) / denom
+  max_rel = float(np.max(rel)) if rel.size else 0.0
+  ok = max_rel <= 1e-9
+  return {
+      'status': _status(ok),
+      'max_rel_err': max_rel,
+      'n': int(recorded.size),
   }
 
 
@@ -247,13 +280,18 @@ def validate_one(digest_dir: Path, pair_dir: Path | None = None) -> dict:
   L = int(params['n'])
   d = float(params['d'])
   kv = _kv(params)
-  conventions = {'dissipation_d': d}
-  mean0 = 0.0
-  if params.get('init_stress') == 'zero':
-    mean0 = 0.0
-  ms = reconstruct_mean_stress(
+  conventions = {'dissipation_d': d, 'injections': ()}
+  mean0 = params.get('mean0', None)
+  if mean0 is None:
+    mean0 = 0.0 if params.get('init_stress') == 'zero' else None
+  ms_recon = reconstruct_mean_stress(
       frame, conventions, L=L, loading_rate=kv, mean0=mean0,
   )
+  # Prefer recorded mean_stress for plateau detection when present.
+  if 'mean_stress' in frame.columns:
+    ms = frame['mean_stress'].to_numpy(dtype=float)
+  else:
+    ms = ms_recon
   t = frame['t'].to_numpy(dtype=float)
   if detect_mean_stress_plateau is None:
     plateau = {
@@ -272,6 +310,7 @@ def validate_one(digest_dir: Path, pair_dir: Path | None = None) -> dict:
       'n_events': int(len(frame)),
       'checks': {
           'run_length': check_run_length(frame, params, plateau),
+          'mean_stress_agreement': check_mean_stress_agreement(frame, ms_recon),
           'steady_state_balance': check_steady_state_balance(
               frame, params, i_start
           ),
