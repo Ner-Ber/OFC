@@ -2479,6 +2479,850 @@ def plot_aftershock_mainshock_border_evolution(
   return fig
 
 
+def plot_magnitude_cascade_escape(
+    cascade,
+    *,
+    omega0=None,
+    m_bins=None,
+    style='scatter',
+    max_points_per_panel=8000,
+    alpha_in=0.25,
+    alpha_out=0.35,
+    point_size=6.0,
+    hist_bins=(40, 40),
+    hist_alpha_in=0.75,
+    hist_alpha_out=0.75,
+    x_lim=None,
+    y_lim=None,
+    r_key='r_com',
+    r_label=None,
+    title=None,
+    show=True,
+    rng=None,
+):
+  r"""Escape trajectories: CoM→epicenter distance vs time, colored in/out.
+
+  ``cascade`` is the dict from ``magnitude_cascade_com_distances``. Each
+  magnitude bin of the *reference* event gets a panel (distance from rupture
+  CoM to follower epicenter vs elapsed time; blue = epicenter inside the
+  reference rupture, red = outside). ``style`` is ``'scatter'`` or
+  ``'hist2d'`` (log-count 2D histograms, inside/outside overlaid). A final
+  panel shows the median first-escape time vs reference magnitude.
+
+  Optional ``x_lim`` / ``y_lim`` force shared trajectory-panel limits (useful
+  for thermal vs athermal comparison); hist2d bin edges follow those limits.
+
+  ``r_key`` selects the distance field (``'r_com'`` or ``'r_com_norm'`` =
+  \(r/\sqrt{A}\)).
+  """
+  style = str(style).lower().strip()
+  if style not in ('scatter', 'hist2d'):
+    raise ValueError(f"style must be 'scatter' or 'hist2d', got {style!r}")
+  if r_key not in cascade:
+    raise KeyError(f'cascade has no distance field {r_key!r}')
+  rng = np.random.default_rng(rng)
+  ref_m = np.asarray(cascade['ref_m'], dtype=float)
+  t = np.asarray(cascade['elapsed_time'], dtype=float)
+  r = np.asarray(cascade[r_key], dtype=float)
+  inside = np.asarray(cascade['inside'], dtype=bool)
+  if r_label is None:
+    if r_key == 'r_com_norm':
+      r_label = r'$r_{\mathrm{CoM}} / \sqrt{A}$'
+    else:
+      r_label = r'$r_{\mathrm{CoM}}$ (lattice)'
+  esc_m = np.asarray(cascade['escape_ref_m'], dtype=float)
+  t_esc = np.asarray(cascade['t_escape'], dtype=float)
+
+  if omega0 is not None and float(omega0) > 0:
+    t0 = 1.0 / float(omega0)
+    t_plot = t / t0
+    t_esc_plot = t_esc / t0
+    x_label = r'elapsed time $(t - t_{\mathrm{ref}}) / t_0$'
+    esc_ylabel = r'first escape time $t_{\mathrm{esc}} / t_0$'
+  else:
+    t_plot = t
+    t_esc_plot = t_esc
+    x_label = r'elapsed time $t - t_{\mathrm{ref}}$'
+    esc_ylabel = r'first escape time $t_{\mathrm{esc}}$'
+
+  if m_bins is None:
+    finite_m = ref_m[np.isfinite(ref_m)]
+    if finite_m.size == 0:
+      finite_m = esc_m[np.isfinite(esc_m)]
+    if finite_m.size == 0:
+      raise ValueError('cascade has no finite reference magnitudes')
+    m_lo = float(np.floor(finite_m.min()))
+    m_hi = float(np.ceil(finite_m.max()) + 1e-9)
+    m_bins = np.arange(m_lo, m_hi + 0.5, 1.0)
+  m_bins = np.asarray(m_bins, dtype=float)
+  bin_pairs = list(zip(m_bins[:-1], m_bins[1:]))
+  # Keep bins that have at least one point cloud sample.
+  active = []
+  for a, b in bin_pairs:
+    if np.any((ref_m >= a) & (ref_m < b) & np.isfinite(t_plot) & (t_plot > 0)):
+      active.append((a, b))
+  if not active:
+    active = bin_pairs[:1]
+
+  n_panels = len(active) + 1
+  n_cols = min(3, n_panels)
+  n_rows = int(np.ceil(n_panels / n_cols))
+  fig, axes = plt.subplots(
+      n_rows,
+      n_cols,
+      figsize=(4.2 * n_cols, 3.6 * n_rows),
+      squeeze=False,
+      constrained_layout=True,
+  )
+  flat = axes.ravel()
+
+  color_in = '#4C78A8'
+  color_out = '#E45756'
+
+  # Shared limits over all trajectory panels (not the escape-time summary).
+  traj_ok = np.isfinite(t_plot) & (t_plot > 0) & np.isfinite(r)
+  if x_lim is None or y_lim is None:
+    if np.any(traj_ok):
+      t_lo = float(np.min(t_plot[traj_ok]))
+      t_hi = float(np.max(t_plot[traj_ok]))
+      if not (t_hi > t_lo):
+        t_hi = t_lo * 10.0 if t_lo > 0 else 10.0
+      # Small pad in log-x / linear-y so markers are not clipped.
+      auto_x = (t_lo / 1.5, t_hi * 1.5)
+      r_max = float(np.max(r[traj_ok]))
+      auto_y = (0.0, r_max * 1.05 if r_max > 0 else 1.0)
+    else:
+      auto_x = (1.0, 10.0)
+      auto_y = (0.0, 1.0)
+    if x_lim is None:
+      x_lim = auto_x
+    if y_lim is None:
+      y_lim = auto_y
+  x_lim = (float(x_lim[0]), float(x_lim[1]))
+  y_lim = (float(y_lim[0]), float(y_lim[1]))
+
+  n_t_bins, n_r_bins = int(hist_bins[0]), int(hist_bins[1])
+  t_edges = np.logspace(np.log10(x_lim[0]), np.log10(x_lim[1]), n_t_bins + 1)
+  r_edges = np.linspace(y_lim[0], y_lim[1], n_r_bins + 1)
+  # Shared log-norm for hist counts across panels (avoid empty-bin issues).
+  hist_vmax = 1.0
+  if style == 'hist2d':
+    for a, b in active:
+      mask = (
+          (ref_m >= a)
+          & (ref_m < b)
+          & np.isfinite(t_plot)
+          & (t_plot > 0)
+          & np.isfinite(r)
+      )
+      if not np.any(mask):
+        continue
+      for sel in (inside[mask], ~inside[mask]):
+        if not np.any(sel):
+          continue
+        h, _, _ = np.histogram2d(
+            t_plot[mask][sel],
+            r[mask][sel],
+            bins=[t_edges, r_edges],
+        )
+        if h.max() > hist_vmax:
+          hist_vmax = float(h.max())
+  hist_norm = mcolors.LogNorm(vmin=1.0, vmax=max(hist_vmax, 1.0))
+
+  for k, (a, b) in enumerate(active):
+    ax = flat[k]
+    mask = (
+        (ref_m >= a)
+        & (ref_m < b)
+        & np.isfinite(t_plot)
+        & (t_plot > 0)
+        & np.isfinite(r)
+    )
+    idx = np.flatnonzero(mask)
+    if style == 'scatter':
+      if idx.size > int(max_points_per_panel):
+        idx = rng.choice(idx, size=int(max_points_per_panel), replace=False)
+      inn = inside[idx]
+      ax.scatter(
+          t_plot[idx][inn],
+          r[idx][inn],
+          s=point_size,
+          c=color_in,
+          alpha=alpha_in,
+          linewidths=0,
+          label='inside',
+          rasterized=True,
+      )
+      ax.scatter(
+          t_plot[idx][~inn],
+          r[idx][~inn],
+          s=point_size,
+          c=color_out,
+          alpha=alpha_out,
+          linewidths=0,
+          label='outside',
+          rasterized=True,
+      )
+      if k == 0:
+        ax.legend(loc='upper left', frameon=False, markerscale=2.0)
+    else:
+      # Overlay log-count 2D histograms for inside / outside.
+      tt = t_plot[idx]
+      rr = r[idx]
+      inn = inside[idx]
+      if np.any(inn):
+        ax.hist2d(
+            tt[inn],
+            rr[inn],
+            bins=[t_edges, r_edges],
+            cmap='Blues',
+            norm=hist_norm,
+            alpha=float(hist_alpha_in),
+            cmin=1,
+        )
+      if np.any(~inn):
+        ax.hist2d(
+            tt[~inn],
+            rr[~inn],
+            bins=[t_edges, r_edges],
+            cmap='Reds',
+            norm=hist_norm,
+            alpha=float(hist_alpha_out),
+            cmin=1,
+        )
+      # Mean / median / CoM in (log t, r) display coordinates.
+      # Note: equal-weight CoM of the raw (t, r) points *is* the arithmetic
+      # mean, so for a distinct third mark we use the centroid in the plotted
+      # plane: (10^{⟨log10 t⟩}, ⟨r⟩) = (geometric-mean t, mean r).
+      if tt.size > 0:
+        t_mean = float(np.mean(tt))
+        r_mean = float(np.mean(rr))
+        t_med = float(np.median(tt))
+        r_med = float(np.median(rr))
+        t_com = float(10.0 ** np.mean(np.log10(tt)))
+        r_com = r_mean
+        marks = (
+            (t_mean, r_mean, 'o', '#FFE066', 'mean'),
+            (t_med, r_med, 's', '#7CFC00', 'median'),
+            (t_com, r_com, 'D', '#00E5FF', 'CoM'),
+        )
+        for tx, ry, mk, col, _lab in marks:
+          ax.scatter(
+              [tx], [ry],
+              s=95,
+              marker=mk,
+              c=col,
+              edgecolors='k',
+              linewidths=1.4,
+              zorder=7,
+          )
+        if k == 0:
+          ax.legend(
+              handles=[
+                  Line2D([0], [0], color=color_in, lw=6, alpha=0.8, label='inside'),
+                  Line2D([0], [0], color=color_out, lw=6, alpha=0.8, label='outside'),
+                  Line2D(
+                      [0], [0], marker='o', color='k', markerfacecolor='#FFE066',
+                      linestyle='None', markersize=8, label=r'mean $(⟨t⟩,⟨r⟩)$',
+                  ),
+                  Line2D(
+                      [0], [0], marker='s', color='k', markerfacecolor='#7CFC00',
+                      linestyle='None', markersize=8, label=r'median $(t,r)$',
+                  ),
+                  Line2D(
+                      [0], [0], marker='D', color='k', markerfacecolor='#00E5FF',
+                      linestyle='None', markersize=8,
+                      label=r'CoM $(10^{⟨\log_{10} t⟩},⟨r⟩)$',
+                  ),
+              ],
+              loc='upper left',
+              frameon=True,
+              framealpha=0.85,
+              fontsize=7,
+          )
+    ax.set_xscale('log')
+    ax.set_xlim(x_lim)
+    ax.set_ylim(y_lim)
+    ax.set_xlabel(x_label)
+    ax.set_ylabel(r_label)
+    ax.set_title(rf'ref $m \in [{a:g},\,{b:g})$')
+
+  # Log-count colorbars matching the inside/outside hist2d overlays.
+  if style == 'hist2d':
+    traj_axes = [flat[i] for i in range(len(active))]
+    sm_in = plt.cm.ScalarMappable(cmap='Blues', norm=hist_norm)
+    sm_out = plt.cm.ScalarMappable(cmap='Reds', norm=hist_norm)
+    sm_in.set_array([])
+    sm_out.set_array([])
+    cbar_in = fig.colorbar(
+        sm_in, ax=traj_axes, fraction=0.022, pad=0.01, location='right',
+    )
+    cbar_in.set_label('inside counts')
+    cbar_out = fig.colorbar(
+        sm_out, ax=traj_axes, fraction=0.022, pad=0.06, location='right',
+    )
+    cbar_out.set_label('outside counts')
+
+  # Escape-time summary on the last used panel slot.
+  # Left axis: clock-time t_esc; right axis: event-count N_esc until first outside.
+  ax_e = flat[len(active)]
+  n_esc_arr = np.asarray(cascade.get('n_escape', []), dtype=float)
+  m_c, t_med, t_lo, t_hi, counts = _su.binned_escape_time_vs_magnitude(
+      esc_m,
+      t_esc_plot,
+      m_bins=m_bins,
+      min_count=5,
+  )
+  handles = []
+  if m_c.size:
+    eb_t = ax_e.errorbar(
+        m_c,
+        t_med,
+        yerr=np.vstack([t_med - t_lo, t_hi - t_med]),
+        fmt='o-',
+        color='0.2',
+        ecolor='0.55',
+        capsize=3,
+        lw=1.4,
+        ms=5,
+        label=r'$t_{\mathrm{esc}}$',
+        zorder=3,
+    )
+    handles.append(eb_t)
+  ax_e.set_yscale('log')
+  ax_e.set_xlabel(r'reference magnitude $m$')
+  ax_e.set_ylabel(esc_ylabel, color='0.2')
+  ax_e.tick_params(axis='y', labelcolor='0.2')
+  ax_e.set_title(r'escape (first outside epicenter)')
+
+  # Secondary axis: event count until first outside epicenter (not sample-size notes).
+  if n_esc_arr.size == esc_m.size and n_esc_arr.size > 0:
+    m_cn, n_med, n_lo, n_hi, n_counts = _su.binned_escape_time_vs_magnitude(
+        esc_m,
+        n_esc_arr,
+        m_bins=m_bins,
+        min_count=5,
+    )
+    if m_cn.size:
+      ax_n = ax_e.twinx()
+      eb_n = ax_n.errorbar(
+          m_cn,
+          n_med,
+          yerr=np.vstack([n_med - n_lo, n_hi - n_med]),
+          fmt='s--',
+          color='#C44E52',
+          ecolor='#E89A9C',
+          capsize=3,
+          lw=1.4,
+          ms=5,
+          label=r'$N_{\mathrm{esc}}$',
+          zorder=2,
+      )
+      ax_n.set_yscale('log')
+      ax_n.set_ylabel(
+          r'events until escape $N_{\mathrm{esc}}$',
+          color='#C44E52',
+      )
+      ax_n.tick_params(axis='y', labelcolor='#C44E52')
+      handles.append(eb_n)
+  if handles:
+    ax_e.legend(handles=handles, loc='upper right', frameon=False, fontsize=8)
+
+  for j in range(len(active) + 1, flat.size):
+    flat[j].set_visible(False)
+
+  if title is None:
+    style_note = ' (2D histogram)' if style == 'hist2d' else ''
+    title = (
+        'Magnitude-cascade escape: distance from rupture CoM to follower '
+        f'epicenter until next event with $m\\geq m_{{\\mathrm{{ref}}}}$'
+        f'{style_note}'
+    )
+  fig.suptitle(title, fontsize=11)
+  if show:
+    plt.show()
+  return fig
+
+
+def plot_magnitude_cascade_sample(
+    catalog,
+    ref_i,
+    *,
+    n,
+    omega0=None,
+    theta=None,
+    d=None,
+    include_terminator=True,
+    max_sequence_events=500,
+    max_boundary_events=120,
+    max_epicenters=800,
+    zoom=True,
+    pad=8,
+    center_periodic=True,
+    highlight_follower_i=None,
+    region_label=None,
+    cascade=None,
+    m_lo=None,
+    m_hi=None,
+    mark_elapsed_time=None,
+    mark_r_com=None,
+    escape_xlim=None,
+    escape_ylim=None,
+    max_escape_points=8000,
+    r_key='r_com',
+    r_label=None,
+    cmap='plasma',
+    cmap_range=(0.0, 0.86),
+    frac_cmap='coolwarm',
+    title=None,
+    show=True,
+    rng=None,
+):
+  r"""Four-panel view of one magnitude cascade (ref → next ≥m, inclusive).
+
+  Panels:
+  1. Top-left: escape-figure distance vs time scatter for the
+     reference magnitude bin, with the selected sample marked.
+  2. Top-right: last-frame-style map (mainshock + aftershocks through the
+     terminating ≥m event).
+  3. Bottom-left: signed epicenter distance to the mainshock edge vs time.
+  4. Bottom-right: magnitude vs time for the cascade sequence.
+  """
+  n = int(n)
+  ref_i = int(ref_i)
+  mags = np.asarray(catalog['m_w'], dtype=float)
+  # Cap runaway cascades for catalog-maximum events (no later ≥m terminator).
+  end_i, has_terminator = _su.magnitude_cascade_end_index(
+      mags,
+      ref_i,
+      include_terminator=include_terminator,
+      max_followers=max(int(max_sequence_events) * 4, 2000),
+  )
+  if highlight_follower_i is not None:
+    end_i = max(int(end_i), int(highlight_follower_i))
+  main = catalog.iloc[ref_i]
+  # Aftershocks: everything after main through cascade end (may be empty).
+  after_slice = catalog.iloc[ref_i + 1:end_i + 1]
+  if hasattr(after_slice, 'iterrows'):
+    after_list_full = [row for _, row in after_slice.iterrows()]
+  else:
+    after_list_full = list(after_slice)
+  n_after_full = len(after_list_full)
+
+  # Keep marked follower + terminator when downsampling long cascades.
+  max_seq = int(max_sequence_events)
+  if n_after_full == 0:
+    after_list = []
+    keep_full_idx = np.zeros(0, dtype=int)
+  elif n_after_full <= max_seq:
+    after_list = after_list_full
+    keep_full_idx = np.arange(n_after_full, dtype=int)
+  else:
+    keep = set(
+        np.round(np.linspace(0, n_after_full - 1, max_seq)).astype(int).tolist()
+    )
+    keep.add(n_after_full - 1)  # terminator
+    if highlight_follower_i is not None:
+      local_h = int(highlight_follower_i) - (ref_i + 1)
+      if 0 <= local_h < n_after_full:
+        keep.add(local_h)
+    keep_full_idx = np.array(sorted(keep), dtype=int)
+    after_list = [after_list_full[i] for i in keep_full_idx]
+
+  t0 = (1.0 / float(omega0)) if (omega0 is not None and float(omega0) > 0) else None
+  t_main = float(main['t']) if ('t' in main and np.isfinite(float(main['t']))) else np.nan
+
+  # --- spatial: subsample boundaries / epicenters for readability ---
+  n_after = len(after_list)
+  if n_after == 0:
+    boundary_idx = np.zeros(0, dtype=int)
+    epi_idx = np.zeros(0, dtype=int)
+  else:
+    n_bound = min(int(max_boundary_events), n_after)
+    if n_bound >= n_after:
+      boundary_idx = np.arange(n_after, dtype=int)
+    else:
+      # Always keep first aftershock and terminator; fill evenly in between.
+      boundary_idx = np.unique(
+          np.round(np.linspace(0, n_after - 1, n_bound)).astype(int)
+      )
+    n_epi = min(int(max_epicenters), n_after)
+    if n_epi >= n_after:
+      epi_idx = np.arange(n_after, dtype=int)
+    else:
+      epi_idx = np.unique(np.round(np.linspace(0, n_after - 1, n_epi)).astype(int))
+
+  map_events = [after_list[i] for i in boundary_idx] if n_after else [main]
+  # Geometry: mainshock as prev (grey); aftershock subsample as colored overlays.
+  # If the cascade has no later events, draw the mainshock alone.
+  (
+      _ev_list, ixs, iys, fijs, init_xp, init_yp, prev_geom, ox, oy, xlim, ylim,
+  ) = _prepare_progression_geometry(
+      map_events if n_after else [main],
+      n=n,
+      prev_event=main if n_after else None,
+      zoom=zoom,
+      pad=pad,
+      center_periodic=center_periodic,
+  )
+  if not n_after:
+    # Promote the sole mainshock to the grey "prev" styling used below.
+    prev_geom = (
+        ixs[0], iys[0], fijs[0], init_xp[0], init_yp[0],
+    )
+    ixs, iys, fijs, init_xp, init_yp = [], [], [], [], []
+    colors_n_map = 0
+  else:
+    colors_n_map = len(map_events)
+
+  base_cmap = plt.get_cmap(cmap) if isinstance(cmap, str) else cmap
+  lo_c, hi_c = float(cmap_range[0]), float(cmap_range[1])
+  n_map = max(int(colors_n_map), 1)
+  if colors_n_map <= 1:
+    sample_t = np.array([0.5 * (lo_c + hi_c)])
+  else:
+    sample_t = np.linspace(lo_c, hi_c, colors_n_map)
+  colors = [base_cmap(float(v)) for v in sample_t]
+
+  fig = plt.figure(figsize=(13.2, 10.4), constrained_layout=True)
+  gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1.0], width_ratios=[1.0, 1.15])
+  ax_esc = fig.add_subplot(gs[0, 0])
+  ax_map = fig.add_subplot(gs[0, 1])
+  ax_dist = fig.add_subplot(gs[1, 0])
+  ax_mag = fig.add_subplot(gs[1, 1])
+
+  # --- top-left: r_CoM vs time scatter for this magnitude bin ---
+  m_ref = float(main['m_w']) if np.isfinite(float(main['m_w'])) else float('nan')
+  if m_lo is None or m_hi is None:
+    if np.isfinite(m_ref):
+      m_lo = float(np.floor(m_ref * 2.0) / 2.0) if m_lo is None else float(m_lo)
+      m_hi = (m_lo + 0.5) if m_hi is None else float(m_hi)
+    else:
+      m_lo, m_hi = 0.0, 0.5
+  else:
+    m_lo, m_hi = float(m_lo), float(m_hi)
+
+  color_in = '#4C78A8'
+  color_out = '#E45756'
+  esc_rng = np.random.default_rng(rng)
+  if r_label is None:
+    if r_key == 'r_com_norm':
+      r_label = r'$r_{\mathrm{CoM}} / \sqrt{A}$'
+    else:
+      r_label = r'$r_{\mathrm{CoM}}$ (lattice)'
+  if cascade is not None and 'elapsed_time' in cascade:
+    if r_key not in cascade:
+      raise KeyError(f'cascade has no distance field {r_key!r}')
+    c_ref_m = np.asarray(cascade['ref_m'], dtype=float)
+    c_t = np.asarray(cascade['elapsed_time'], dtype=float)
+    c_r = np.asarray(cascade[r_key], dtype=float)
+    c_in = np.asarray(cascade['inside'], dtype=bool)
+    c_ref_i = np.asarray(cascade['ref_i'], dtype=int)
+    c_foll_i = np.asarray(cascade['follower_i'], dtype=int)
+    if t0 is not None:
+      c_t_plot = c_t / t0
+      esc_xlabel = r'elapsed time $(t - t_{\mathrm{ref}}) / t_0$'
+    else:
+      c_t_plot = c_t
+      esc_xlabel = r'elapsed time $t - t_{\mathrm{ref}}$'
+    esc_mask = (
+        np.isfinite(c_ref_m)
+        & (c_ref_m >= m_lo)
+        & (c_ref_m < m_hi)
+        & np.isfinite(c_t_plot)
+        & (c_t_plot > 0)
+        & np.isfinite(c_r)
+    )
+    esc_idx = np.flatnonzero(esc_mask)
+    if esc_idx.size > int(max_escape_points):
+      esc_idx = esc_rng.choice(esc_idx, size=int(max_escape_points), replace=False)
+    inn = c_in[esc_idx]
+    ax_esc.scatter(
+        c_t_plot[esc_idx][inn],
+        c_r[esc_idx][inn],
+        s=5,
+        c=color_in,
+        alpha=0.22,
+        linewidths=0,
+        label='inside',
+        rasterized=True,
+        zorder=1,
+    )
+    ax_esc.scatter(
+        c_t_plot[esc_idx][~inn],
+        c_r[esc_idx][~inn],
+        s=5,
+        c=color_out,
+        alpha=0.28,
+        linewidths=0,
+        label='outside',
+        rasterized=True,
+        zorder=1,
+    )
+    # Mark the selected sample (by indices, else by provided t/r).
+    mark_t = mark_r = None
+    if highlight_follower_i is not None:
+      hit = np.flatnonzero(
+          (c_ref_i == int(ref_i)) & (c_foll_i == int(highlight_follower_i))
+      )
+      if hit.size:
+        mark_t = float(c_t_plot[hit[0]])
+        mark_r = float(c_r[hit[0]])
+    if mark_t is None and mark_elapsed_time is not None and mark_r_com is not None:
+      mark_t = (
+          float(mark_elapsed_time) / t0
+          if t0 is not None
+          else float(mark_elapsed_time)
+      )
+      mark_r = float(mark_r_com)
+    if mark_t is not None and mark_r is not None and mark_t > 0:
+      ax_esc.scatter(
+          [mark_t],
+          [mark_r],
+          s=110,
+          c='none',
+          edgecolors='k',
+          linewidths=1.8,
+          zorder=5,
+          label='sample',
+      )
+      ax_esc.scatter(
+          [mark_t],
+          [mark_r],
+          s=28,
+          c='k',
+          zorder=6,
+      )
+    if escape_xlim is not None:
+      ax_esc.set_xlim(escape_xlim)
+    if escape_ylim is not None:
+      ax_esc.set_ylim(escape_ylim)
+    ax_esc.set_xscale('log')
+    ax_esc.set_xlabel(esc_xlabel)
+    ax_esc.set_ylabel(r_label)
+    ax_esc.set_title(rf'escape scatter, ref $m \in [{m_lo:g},\,{m_hi:g})$', fontsize=10)
+    ax_esc.legend(loc='upper left', frameon=False, markerscale=1.6, fontsize=8)
+  else:
+    ax_esc.text(
+        0.5,
+        0.5,
+        'pass ``cascade=...`` to show\n$r_{\\mathrm{CoM}}$ vs time scatter',
+        ha='center',
+        va='center',
+        transform=ax_esc.transAxes,
+        fontsize=10,
+        color='0.4',
+    )
+    ax_esc.set_axis_off()
+
+  # Mainshock rupture (grey).
+  if prev_geom is not None:
+    _pix, _piy, prev_fij, prev_xp, prev_yp = prev_geom
+    prev_segs = rupture_boundary_segments(prev_fij, n, ox=ox, oy=oy)
+    if getattr(prev_segs, 'size', 0) > 0:
+      ax_map.add_collection(
+          LineCollection(prev_segs, colors='0.55', linewidths=2.0, zorder=2)
+      )
+    ax_map.scatter(
+        [prev_yp], [prev_xp], c='0.55', s=55, marker='*',
+        edgecolors='k', linewidths=0.6, zorder=5, label='mainshock',
+    )
+
+  for k, (xp, yp, fij, col) in enumerate(zip(init_xp, init_yp, fijs, colors)):
+    segs = rupture_boundary_segments(fij, n, ox=ox, oy=oy)
+    if getattr(segs, 'size', 0) > 0:
+      ax_map.add_collection(
+          LineCollection(segs, colors=[col], linewidths=1.2, zorder=3)
+      )
+    ax_map.scatter(
+        [yp], [xp], c=[col], s=28, edgecolors='k', linewidths=0.35, zorder=4,
+    )
+
+  # Extra epicenters not in the boundary subsample.
+  if n_after and epi_idx.size:
+    epi_x = np.array([int(after_list[i]['initiator_x']) % n for i in epi_idx])
+    epi_y = np.array([int(after_list[i]['initiator_y']) % n for i in epi_idx])
+    epi_xp = (epi_x - ox) % n
+    epi_yp = (epi_y - oy) % n
+    if n_after > 1:
+      epi_colors = base_cmap(
+          np.linspace(lo_c, hi_c, n_after)[epi_idx]
+      )
+    else:
+      epi_colors = base_cmap(np.array([0.5 * (lo_c + hi_c)]))
+    ax_map.scatter(
+        epi_yp, epi_xp, c=epi_colors, s=10, alpha=0.85,
+        edgecolors='none', zorder=3.5,
+    )
+
+  marked_local = None
+  if highlight_follower_i is not None and n_after_full:
+    hi = int(highlight_follower_i)
+    local_full = hi - (ref_i + 1)
+    if 0 <= local_full < n_after_full:
+      # Index into possibly downsampled after_list.
+      where = np.flatnonzero(keep_full_idx == local_full)
+      if where.size:
+        marked_local = int(where[0])
+      hx = int(after_list_full[local_full]['initiator_x']) % n
+      hy = int(after_list_full[local_full]['initiator_y']) % n
+      ax_map.scatter(
+          [(hy - oy) % n], [(hx - ox) % n],
+          c='none', s=120, marker='o', edgecolors='k', linewidths=1.6,
+          zorder=6, label='marked follower',
+      )
+
+  ax_map.set_xlim(*xlim)
+  ax_map.set_ylim(*ylim)
+  ax_map.set_aspect('equal')
+  fmt_y = FuncFormatter(lambda v, _, oy=oy, n=n: f'{int(round(v) + oy) % n}')
+  fmt_x = FuncFormatter(lambda v, _, ox=ox, n=n: f'{int(round(v) + ox) % n}')
+  ax_map.xaxis.set_major_formatter(fmt_y)
+  ax_map.yaxis.set_major_formatter(fmt_x)
+  ax_map.set_xlabel('Y')
+  ax_map.set_ylabel('X')
+  ax_map.grid(True, color='0.90', linewidth=0.5, zorder=0)
+  ax_map.legend(loc='best', frameon=True, framealpha=0.85, fontsize=8)
+
+  # Colorbar for aftershock index along the cascade.
+  if n_after > 0:
+    disc_cmap = ListedColormap(
+        [base_cmap(v) for v in np.linspace(lo_c, hi_c, max(n_after, 2))]
+    )
+    norm = mcolors.Normalize(vmin=1, vmax=max(n_after, 2))
+    sm = plt.cm.ScalarMappable(cmap=disc_cmap, norm=norm)
+    sm.set_array([])
+    cbar = fig.colorbar(sm, ax=ax_map, fraction=0.02, pad=0.01)
+    cbar.set_label('aftershock index (older → newer)')
+
+  m_main = float(main['m_w']) if np.isfinite(float(main['m_w'])) else float('nan')
+  a_main = int(main['avalanche_size']) if 'avalanche_size' in main else -1
+  map_title = (
+      f'main i={ref_i}, m={m_main:.2f}, A={a_main:,}  →  '
+      f'{n_after_full} events through i={end_i}'
+  )
+  if region_label:
+    map_title = f'{region_label}\n{map_title}'
+  notes = []
+  if n_after_full > max_seq:
+    notes.append(f'sequence panels show {n_after}/{n_after_full}')
+  if n_after > max_boundary_events:
+    notes.append(
+        f'boundaries {len(ixs)}/{n_after_full}; epicenters {epi_idx.size}/{n_after_full}'
+    )
+  if notes:
+    map_title += '\n(' + '; '.join(notes) + ')'
+  ax_map.set_title(map_title, fontsize=10)
+
+  # --- signed distance panel ---
+  if n_after > 0:
+    metrics = _su.aftershock_mainshock_border_metrics(main, after_list, n)
+    t_raw = metrics['elapsed_time']
+    d_signed = metrics['signed_epicenter_distance']
+    f_out = metrics['outside_fraction']
+    areas = metrics['avalanche_size']
+    if t0 is not None:
+      t_plot = t_raw / t0
+      x_label = r'time since mainshock $(t - t_{\mathrm{main}}) / t_0$'
+    else:
+      t_plot = t_raw
+      x_label = r'time since mainshock $t - t_{\mathrm{main}}$'
+    valid = np.isfinite(t_plot) & (t_plot > 0) & np.isfinite(d_signed)
+    sizes = 18.0 + 24.0 * np.log10(np.maximum(areas.astype(float), 1.0))
+    frac_cmap_obj = plt.get_cmap(frac_cmap) if isinstance(frac_cmap, str) else frac_cmap
+    sc = ax_dist.scatter(
+        t_plot[valid],
+        d_signed[valid],
+        c=f_out[valid],
+        s=sizes[valid],
+        cmap=frac_cmap_obj,
+        vmin=0.0,
+        vmax=1.0,
+        edgecolors='k',
+        linewidths=0.25,
+        zorder=3,
+    )
+    ax_dist.axhline(0.0, color='k', ls='--', lw=1.0, zorder=2)
+    y0, y1 = ax_dist.get_ylim()
+    ax_dist.axhspan(min(y0, -1.0), 0.0, color='#4C78A8', alpha=0.08, zorder=0)
+    ax_dist.set_ylim(y0, y1)
+    if np.any(valid):
+      ax_dist.set_xscale('log')
+    ax_dist.set_xlabel(x_label)
+    ax_dist.set_ylabel('signed epicenter distance\nto mainshock edge (sites)')
+    cbar2 = fig.colorbar(sc, ax=ax_dist, fraction=0.05, pad=0.02)
+    cbar2.set_label('fraction outside\nmainshock border')
+    if marked_local is not None and bool(valid[marked_local]):
+      ax_dist.scatter(
+          [t_plot[marked_local]], [d_signed[marked_local]],
+          s=140, facecolors='none', edgecolors='k', linewidths=1.5, zorder=5,
+      )
+  else:
+    ax_dist.text(0.5, 0.5, 'no aftershocks in cascade', ha='center', va='center',
+                 transform=ax_dist.transAxes)
+    ax_dist.set_axis_off()
+
+  # --- magnitude vs time (same downsampled aftershock set + mainshock) ---
+  t_seq = np.array(
+      [float(main['t'])] + [float(ev['t']) for ev in after_list], dtype=float,
+  )
+  m_seq = np.array(
+      [float(main['m_w'])] + [float(ev['m_w']) for ev in after_list], dtype=float,
+  )
+  if t0 is not None and np.isfinite(t_main):
+    t_rel = (t_seq - t_main) / t0
+    # Mainshock at a small positive sentinel for log axis.
+    t_rel = np.where(t_rel <= 0, 1e-2, t_rel)
+    ax_mag.set_xlabel(r'time since mainshock $(t - t_{\mathrm{main}}) / t_0$')
+  else:
+    t_rel = t_seq - t_main
+    ax_mag.set_xlabel(r'time since mainshock $t - t_{\mathrm{main}}$')
+  ax_mag.axhline(m_main, color='0.5', ls=':', lw=1.0, label=rf'$m_{{\mathrm{{ref}}}}={m_main:.2f}$')
+  ax_mag.scatter(t_rel[0:1], m_seq[0:1], c='0.35', s=70, marker='*', zorder=4, label='mainshock')
+  if m_seq.size > 1:
+    ax_mag.plot(t_rel[1:], m_seq[1:], '-', color='0.75', lw=0.8, zorder=1)
+    ax_mag.scatter(
+        t_rel[1:], m_seq[1:],
+        c=np.arange(1, m_seq.size),
+        cmap=ListedColormap([base_cmap(v) for v in np.linspace(lo_c, hi_c, max(m_seq.size - 1, 2))]),
+        s=22,
+        zorder=3,
+    )
+    # Terminator marker.
+    ax_mag.scatter(
+        [t_rel[-1]], [m_seq[-1]],
+        s=90, marker='D', facecolors='none', edgecolors='k', linewidths=1.3,
+        zorder=5, label='terminator ($m\\geq m_{\\mathrm{ref}}$)',
+    )
+  if marked_local is not None:
+    ax_mag.scatter(
+        [t_rel[marked_local + 1]], [m_seq[marked_local + 1]],
+        s=140, facecolors='none', edgecolors='k', linewidths=1.5, zorder=6,
+        label='marked follower',
+    )
+  if np.any(np.isfinite(t_rel) & (t_rel > 0)):
+    ax_mag.set_xscale('log')
+  ax_mag.set_ylabel(r'magnitude $m_w$')
+  ax_mag.legend(loc='best', fontsize=8, frameon=False)
+  ax_mag.set_title('magnitude vs time', fontsize=10)
+  ax_dist.set_title('signed distance to mainshock edge', fontsize=10)
+
+  meta = [f'$N={n}$']
+  if theta is not None:
+    meta.append(rf'$\theta$={float(theta):.2e}')
+  if d is not None:
+    meta.append(rf'$d$={float(d):.3g}')
+  if not has_terminator:
+    meta.append('no ≥m terminator (truncated)')
+  if title is None:
+    title = 'Magnitude-cascade sample (through next $m\\geq m_{\\mathrm{ref}}$)'
+  fig.suptitle(f"{title} ({', '.join(meta)})", fontsize=12)
+
+  if show:
+    plt.show()
+  return fig
+
+
 def plot_yang_fig12(
     times,
     mags,

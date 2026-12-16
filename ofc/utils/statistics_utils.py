@@ -385,6 +385,503 @@ def rupture_center_of_mass(failed_ij, n):
   return coords[0], coords[1]
 
 
+def periodic_distance_2d(x0, y0, x1, y1, n):
+  """Minimum-image Euclidean distance on an ``n``-periodic torus."""
+  n = float(n)
+  half = 0.5 * n
+  dx = (float(x1) - float(x0) + half) % n - half
+  dy = (float(y1) - float(y0) + half) % n - half
+  return float(np.hypot(dx, dy))
+
+
+def magnitude_cascade_com_distances(
+    catalog,
+    n,
+    *,
+    min_m=None,
+    max_m=None,
+    ref_indices=None,
+    include_terminator=False,
+    max_followers_per_ref=None,
+):
+  r"""Follower distances from rupture CoM until the next ≥-magnitude event.
+
+  For each reference event ``i`` of magnitude ``m_i``, consider catalog events
+  ``i+1, i+2, …`` until (and optionally including) the first later event with
+  magnitude ``≥ m_i``. For each follower, record:
+
+  - elapsed time since ``i``
+  - periodic distance from the CoM of ``i``'s rupture (``failed_ij``) to the
+    follower's epicenter (``initiator_x/y``)
+  - whether that epicenter lies inside ``i``'s rupture
+
+  The first outside epicenter defines the spatial **escape**:
+  ``t_escape`` = clock wait \(t_j - t_i\), and ``n_escape`` = number of
+  post-reference events until (and including) that first outside epicenter
+  \(j\) (rate-normalized escape depth). Both are ``nan`` if every follower
+  stays inside.
+
+  Returns a dict of 1-d arrays (long-form point cloud plus per-ref summary):
+
+  - point cloud: ``ref_i``, ``follower_i``, ``ref_m``, ``elapsed_time``,
+    ``r_com``, ``inside``
+  - per reference: ``escape_ref_i``, ``escape_ref_m``, ``t_escape``,
+    ``n_escape``, ``n_followers``, ``n_outside``
+  """
+  n = int(n)
+  if hasattr(catalog, 'iloc'):
+    n_ev = len(catalog)
+    times = np.asarray(catalog['t'], dtype=float)
+    mags = np.asarray(catalog['m_w'], dtype=float)
+    epi_x = np.asarray(catalog['initiator_x'], dtype=int) % n
+    epi_y = np.asarray(catalog['initiator_y'], dtype=int) % n
+    failed_col = catalog['failed_ij']
+    if 'avalanche_size' in catalog:
+      areas = np.asarray(catalog['avalanche_size'], dtype=float)
+    else:
+      areas = np.full(n_ev, np.nan, dtype=float)
+  else:
+    raise TypeError('catalog must be a DataFrame-like with failed_ij')
+
+  if ref_indices is None:
+    refs = np.arange(n_ev, dtype=int)
+  else:
+    refs = np.asarray(ref_indices, dtype=int).ravel()
+  if min_m is not None:
+    refs = refs[mags[refs] >= float(min_m)]
+  if max_m is not None:
+    refs = refs[mags[refs] < float(max_m)]
+  # Need at least one later catalog slot to search for a terminator.
+  refs = refs[refs < n_ev - 1]
+
+  empty = {
+      'ref_i': np.zeros(0, dtype=int),
+      'follower_i': np.zeros(0, dtype=int),
+      'ref_m': np.zeros(0, dtype=float),
+      'elapsed_time': np.zeros(0, dtype=float),
+      'r_com': np.zeros(0, dtype=float),
+      'ref_area': np.zeros(0, dtype=float),
+      'r_com_norm': np.zeros(0, dtype=float),
+      'inside': np.zeros(0, dtype=bool),
+      'escape_ref_i': np.zeros(0, dtype=int),
+      'escape_ref_m': np.zeros(0, dtype=float),
+      't_escape': np.zeros(0, dtype=float),
+      'n_escape': np.zeros(0, dtype=float),
+      'n_followers': np.zeros(0, dtype=int),
+      'n_outside': np.zeros(0, dtype=int),
+  }
+  if refs.size == 0:
+    return empty
+
+  ref_i_out = []
+  follower_i_out = []
+  ref_m_out = []
+  elapsed_out = []
+  r_out = []
+  area_out = []
+  inside_out = []
+
+  esc_ref_i = []
+  esc_ref_m = []
+  t_escape = []
+  n_escape = []
+  n_followers = []
+  n_outside = []
+
+  half = 0.5 * float(n)
+  n_f = float(n)
+  max_f = None if max_followers_per_ref is None else int(max_followers_per_ref)
+  # Prefer a dense mask for large ruptures; set lookup for small ones.
+  mask_area_cut = 4096
+
+  for i in refs:
+    mi = float(mags[i])
+    if not np.isfinite(mi):
+      continue
+    ti = float(times[i])
+    if not np.isfinite(ti):
+      continue
+
+    raw = failed_col.iloc[i] if hasattr(failed_col, 'iloc') else failed_col[i]
+    fij = np.asarray(raw, dtype=int) if raw is not None else np.zeros((0, 2), dtype=int)
+    use_mask = False
+    ruptured_flat = None
+    main_mask = None
+    if fij.ndim != 2 or fij.size == 0:
+      cx = float(epi_x[i])
+      cy = float(epi_y[i])
+      ruptured_flat = {int(epi_x[i]) * n + int(epi_y[i])}
+    else:
+      fij = fij % n
+      cx, cy = rupture_center_of_mass(fij, n)
+      if not (np.isfinite(cx) and np.isfinite(cy)):
+        cx = float(epi_x[i])
+        cy = float(epi_y[i])
+      if fij.shape[0] >= mask_area_cut:
+        main_mask = np.zeros((n, n), dtype=bool)
+        main_mask[fij[:, 0], fij[:, 1]] = True
+        use_mask = True
+      else:
+        ruptured_flat = set((fij[:, 0] * n + fij[:, 1]).tolist())
+
+    # Scan forward to the first later event with m ≥ m_i.
+    end = i + 1
+    while end < n_ev and not (
+        np.isfinite(mags[end]) and float(mags[end]) >= mi
+    ):
+      end += 1
+    stop = end + 1 if (include_terminator and end < n_ev) else end
+    j_hi = stop
+    if max_f is not None:
+      j_hi = min(j_hi, i + 1 + max_f)
+    if j_hi <= i + 1:
+      esc_ref_i.append(int(i))
+      esc_ref_m.append(mi)
+      t_escape.append(float('nan'))
+      n_escape.append(float('nan'))
+      n_followers.append(0)
+      n_outside.append(0)
+      continue
+
+    js = np.arange(i + 1, j_hi, dtype=int)
+    dt = times[js] - ti
+    ok = np.isfinite(dt) & (dt >= 0)
+    js = js[ok]
+    dt = dt[ok]
+    if js.size == 0:
+      esc_ref_i.append(int(i))
+      esc_ref_m.append(mi)
+      t_escape.append(float('nan'))
+      n_escape.append(float('nan'))
+      n_followers.append(0)
+      n_outside.append(0)
+      continue
+
+    jx = epi_x[js]
+    jy = epi_y[js]
+    dx = (jx.astype(float) - cx + half) % n_f - half
+    dy = (jy.astype(float) - cy + half) % n_f - half
+    rr = np.hypot(dx, dy)
+    if use_mask:
+      is_in = main_mask[jx, jy]
+    else:
+      flats = jx * n + jy
+      is_in = np.fromiter(
+          (int(f) in ruptured_flat for f in flats),
+          dtype=bool,
+          count=flats.size,
+      )
+
+    n_foll = int(js.size)
+    n_out = int((~is_in).sum())
+    if n_out > 0:
+      k_esc = int(np.flatnonzero(~is_in)[0])
+      t_esc = float(dt[k_esc])
+      n_esc = float(k_esc + 1)  # events after ref until first outside (inclusive)
+    else:
+      t_esc = float('nan')
+      n_esc = float('nan')
+
+    area_i = float(areas[i]) if np.isfinite(areas[i]) and areas[i] > 0 else np.nan
+
+    ref_i_out.extend([int(i)] * n_foll)
+    follower_i_out.extend(js.tolist())
+    ref_m_out.extend([mi] * n_foll)
+    elapsed_out.extend(dt.tolist())
+    r_out.extend(rr.tolist())
+    area_out.extend([area_i] * n_foll)
+    inside_out.extend(is_in.tolist())
+
+    esc_ref_i.append(int(i))
+    esc_ref_m.append(mi)
+    t_escape.append(t_esc)
+    n_escape.append(n_esc)
+    n_followers.append(n_foll)
+    n_outside.append(n_out)
+
+  r_com = np.asarray(r_out, dtype=float)
+  ref_area = np.asarray(area_out, dtype=float)
+  with np.errstate(invalid='ignore', divide='ignore'):
+    r_com_norm = r_com / np.sqrt(ref_area)
+
+  return {
+      'ref_i': np.asarray(ref_i_out, dtype=int),
+      'follower_i': np.asarray(follower_i_out, dtype=int),
+      'ref_m': np.asarray(ref_m_out, dtype=float),
+      'elapsed_time': np.asarray(elapsed_out, dtype=float),
+      'r_com': r_com,
+      'ref_area': ref_area,
+      'r_com_norm': r_com_norm,
+      'inside': np.asarray(inside_out, dtype=bool),
+      'escape_ref_i': np.asarray(esc_ref_i, dtype=int),
+      'escape_ref_m': np.asarray(esc_ref_m, dtype=float),
+      't_escape': np.asarray(t_escape, dtype=float),
+      'n_escape': np.asarray(n_escape, dtype=float),
+      'n_followers': np.asarray(n_followers, dtype=int),
+      'n_outside': np.asarray(n_outside, dtype=int),
+  }
+
+
+def magnitude_cascade_end_index(
+    mags,
+    ref_i,
+    *,
+    include_terminator=True,
+    max_followers=None,
+):
+  """Inclusive catalog index of the cascade end after ``ref_i``.
+
+  Scans forward to the first later event with ``m ≥ m[ref_i]``. With
+  ``include_terminator=True`` (default) that event is included; otherwise the
+  last strictly smaller follower is returned (or ``ref_i`` if none).
+
+  If no later ≥m event exists (e.g. the catalog maximum), the scan stops at
+  the last catalog event, optionally truncated by ``max_followers``.
+  Returns ``(end_i, has_terminator)``.
+  """
+  mags = np.asarray(mags, dtype=float)
+  ref_i = int(ref_i)
+  n_ev = int(mags.size)
+  if ref_i < 0 or ref_i >= n_ev:
+    raise IndexError(f'ref_i={ref_i} out of range for catalog of length {n_ev}')
+  mi = float(mags[ref_i])
+  if not np.isfinite(mi):
+    return ref_i, False
+  limit = n_ev
+  if max_followers is not None:
+    limit = min(limit, ref_i + 1 + int(max_followers))
+  end = ref_i + 1
+  while end < limit and not (np.isfinite(mags[end]) and float(mags[end]) >= mi):
+    end += 1
+  has_term = end < n_ev and np.isfinite(mags[end]) and float(mags[end]) >= mi
+  if include_terminator and has_term:
+    return int(end), True
+  if end > ref_i + 1:
+    # No terminator inside the scan window: last follower (truncated if needed).
+    return int(min(end, limit) - 1), False
+  return ref_i, False
+
+
+def marked_escape_region_specs():
+  """Circled clusters on the Δm=0.5 magnitude-cascade escape figure.
+
+  Each spec is a window in ``(m_ref, log10((t-t_ref)/t_0), r_CoM)`` used to
+  pick one example cascade per marked region.
+  """
+  specs = []
+  rows = [
+      (0.0, 0.5, [
+          (3.0, 100, 0.8, 120, 'early_near'),
+          (10.0, 800, 0.7, 200, 'late_far'),
+          (12.5, 850, 0.8, 200, 'late_far_edge'),
+      ]),
+      (0.5, 1.0, [
+          (4.0, 150, 0.8, 150, 'early_near'),
+          (10.0, 800, 0.7, 200, 'late_far'),
+      ]),
+      (1.0, 1.5, [
+          (4.0, 100, 0.8, 150, 'early_near'),
+          (10.5, 850, 0.7, 200, 'late_far'),
+      ]),
+      (1.5, 2.0, [
+          (4.0, 900, 0.7, 200, 'early_far'),
+          (5.0, 180, 0.7, 150, 'mid_near'),
+          (10.5, 900, 0.7, 200, 'late_far'),
+      ]),
+      (2.0, 2.5, [
+          (4.0, 800, 0.7, 200, 'early_far'),
+          (5.5, 100, 0.7, 150, 'mid_near'),
+          (10.5, 900, 0.7, 200, 'late_far'),
+      ]),
+      (2.5, 3.0, [
+          (4.5, 10, 0.8, 80, 'early_near'),
+          (5.0, 850, 0.7, 200, 'mid_far'),
+          (11.5, 900, 0.7, 200, 'late_far'),
+      ]),
+      (3.0, 3.5, [
+          (5.0, 750, 0.7, 200, 'mid_far'),
+          (6.0, 200, 0.7, 150, 'mid_near'),
+          (11.0, 800, 0.7, 200, 'late_far'),
+      ]),
+      (3.5, 4.0, [
+          (6.0, 50, 0.8, 100, 'mid_near'),
+          (6.5, 750, 0.7, 200, 'mid_far'),
+          (12.5, 800, 0.8, 200, 'late_far'),
+      ]),
+      (4.0, 4.5, [
+          (3.5, 80, 1.0, 150, 'early_near_a'),
+          (5.0, 150, 1.0, 150, 'early_near_b'),
+          (4.0, 850, 1.0, 200, 'early_far'),
+          (9.0, 850, 1.2, 200, 'late_far'),
+      ]),
+      (6.0, 6.5, [
+          (2.5, 300, 1.2, 200, 'early_mid_r'),
+          (2.5, 1100, 1.2, 250, 'early_high_r'),
+      ]),
+  ]
+  for m_lo, m_hi, centers in rows:
+    for logt_c, r_c, dlogt, dr, tag in centers:
+      specs.append({
+          'id': f'm{m_lo:g}-{m_hi:g}_{tag}',
+          'm_lo': float(m_lo),
+          'm_hi': float(m_hi),
+          'logt_c': float(logt_c),
+          'r_c': float(r_c),
+          'dlogt': float(dlogt),
+          'dr': float(dr),
+          'tag': tag,
+      })
+  return specs
+
+
+def sample_marked_escape_regions(
+    cascade,
+    *,
+    omega0,
+    region_specs=None,
+    catalog_mags=None,
+    r_key='r_com',
+    rng=None,
+):
+  """Pick one cascade point nearest each marked escape-figure region.
+
+  ``cascade`` is the dict from ``magnitude_cascade_com_distances``. Returns a
+  list of dicts with region metadata plus ``ref_i``, ``follower_i``,
+  ``elapsed_time``, ``r_com`` (value from ``r_key``), ``inside``, ``ref_m``.
+
+  When ``catalog_mags`` is provided, prefer candidates whose cascade has a
+  later ≥m terminator within 5000 followers.
+
+  ``r_key`` selects which distance field the region windows apply to
+  (``'r_com'`` or ``'r_com_norm'``).
+  """
+  rng = np.random.default_rng(rng)
+  if region_specs is None:
+    region_specs = marked_escape_region_specs()
+  if omega0 is None or float(omega0) <= 0:
+    raise ValueError('omega0 must be positive to match escape-figure time units')
+  if r_key not in cascade:
+    raise KeyError(f'cascade has no distance field {r_key!r}')
+  t0 = 1.0 / float(omega0)
+  ref_i = np.asarray(cascade['ref_i'], dtype=int)
+  follower_i = np.asarray(cascade['follower_i'], dtype=int)
+  ref_m = np.asarray(cascade['ref_m'], dtype=float)
+  elapsed = np.asarray(cascade['elapsed_time'], dtype=float)
+  r_com = np.asarray(cascade[r_key], dtype=float)
+  inside = np.asarray(cascade['inside'], dtype=bool)
+  t_plot = elapsed / t0
+  logt = np.full(t_plot.shape, np.nan, dtype=float)
+  ok_t = np.isfinite(t_plot) & (t_plot > 0)
+  logt[ok_t] = np.log10(t_plot[ok_t])
+
+  samples = []
+  if catalog_mags is not None:
+    catalog_mags = np.asarray(catalog_mags, dtype=float)
+
+  for spec in region_specs:
+    mask = (
+        ok_t
+        & np.isfinite(r_com)
+        & np.isfinite(ref_m)
+        & (ref_m >= spec['m_lo'])
+        & (ref_m < spec['m_hi'])
+        & (np.abs(logt - spec['logt_c']) <= spec['dlogt'])
+        & (np.abs(r_com - spec['r_c']) <= spec['dr'])
+    )
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+      samples.append({**spec, 'ref_i': None, 'follower_i': None, 'n_candidates': 0})
+      continue
+    # Prefer the candidate closest to the circle center in normalized (logt, r).
+    dlog = (logt[idx] - spec['logt_c']) / max(spec['dlogt'], 1e-9)
+    drn = (r_com[idx] - spec['r_c']) / max(spec['dr'], 1e-9)
+    dist2 = dlog * dlog + drn * drn
+    order = np.argsort(dist2)
+    # Among the nearest candidates, prefer refs that have a later ≥m terminator
+    # within a moderate window (so the cascade is well-defined).
+    chosen = None
+    for cand in order[: min(40, order.size)]:
+      j = int(idx[int(cand)])
+      ri = int(ref_i[j])
+      if catalog_mags is not None:
+        _end, has_term = magnitude_cascade_end_index(
+            catalog_mags, ri, include_terminator=True, max_followers=5000,
+        )
+        if not has_term and order.size > 1:
+          continue
+      chosen = j
+      break
+    if chosen is None:
+      chosen = int(idx[int(order[0])])
+    pick = int(chosen)
+    samples.append({
+        **spec,
+        'ref_i': int(ref_i[pick]),
+        'follower_i': int(follower_i[pick]),
+        'elapsed_time': float(elapsed[pick]),
+        'r_com': float(r_com[pick]),
+        'inside': bool(inside[pick]),
+        'ref_m': float(ref_m[pick]),
+        'n_candidates': int(idx.size),
+    })
+  return samples
+
+
+def binned_escape_time_vs_magnitude(
+    escape_ref_m,
+    t_escape,
+    *,
+    m_bins=None,
+    min_count=5,
+):
+  """Median / quartiles of first-escape time in magnitude bins.
+
+  Returns ``m_centers, t_med, t_lo, t_hi, counts`` (25/50/75 percentiles).
+  Bins with fewer than ``min_count`` finite escape times are dropped.
+  """
+  m = np.asarray(escape_ref_m, dtype=float)
+  t = np.asarray(t_escape, dtype=float)
+  ok = np.isfinite(m) & np.isfinite(t) & (t > 0)
+  m = m[ok]
+  t = t[ok]
+  if m.size == 0:
+    return (
+        np.zeros(0),
+        np.zeros(0),
+        np.zeros(0),
+        np.zeros(0),
+        np.zeros(0, dtype=int),
+    )
+  if m_bins is None:
+    m_lo = float(np.floor(m.min()))
+    m_hi = float(np.ceil(m.max()) + 1e-9)
+    m_bins = np.arange(m_lo, m_hi + 0.5, 0.5)
+  m_bins = np.asarray(m_bins, dtype=float)
+  centers = []
+  med = []
+  lo = []
+  hi = []
+  counts = []
+  for a, b in zip(m_bins[:-1], m_bins[1:]):
+    sel = (m >= a) & (m < b)
+    n_sel = int(sel.sum())
+    if n_sel < int(min_count):
+      continue
+    tt = t[sel]
+    centers.append(0.5 * (a + b))
+    med.append(float(np.median(tt)))
+    lo.append(float(np.percentile(tt, 25)))
+    hi.append(float(np.percentile(tt, 75)))
+    counts.append(n_sel)
+  return (
+      np.asarray(centers, dtype=float),
+      np.asarray(med, dtype=float),
+      np.asarray(lo, dtype=float),
+      np.asarray(hi, dtype=float),
+      np.asarray(counts, dtype=int),
+  )
+
+
 def aftershock_radial_correlation(
     after_x,
     after_y,
@@ -660,6 +1157,155 @@ def aftershock_connected_radial_correlation(
   raise ValueError(
       f"normalize must be 'none', 'var', or 'pair', got {normalize!r}"
   )
+
+
+def events_in_time_window(times, t_center, delta_t):
+  """Boolean mask for events in ``[t_center - Δt/2, t_center + Δt/2]``."""
+  times = np.asarray(times, dtype=float).ravel()
+  half = 0.5 * float(delta_t)
+  t_c = float(t_center)
+  if not np.isfinite(t_c) or not np.isfinite(half) or half < 0:
+    raise ValueError('t_center and delta_t must be finite with delta_t >= 0')
+  return (times >= t_c - half) & (times <= t_c + half)
+
+
+def epicenter_correlation_integral(x, y, radii, n=None, method='auto'):
+  r"""Grassberger–Procaccia correlation integral \(C_2(r)\) of epicenters.
+
+  Weiss et al. (2026) Fig. 2b:
+
+  \[
+  C_2(r) = \frac{2 N_p}{N_e (N_e - 1)},
+  \]
+
+  where \(N_e\) is the number of events and \(N_p\) is the number of unordered
+  pairs whose epicenter separation is at most \(r\).
+
+  Distances use the minimum-image Euclidean metric on an ``n``-periodic
+  torus when ``n`` is given; otherwise ordinary Euclidean distance in the
+  plane.
+
+  Args:
+    x, y: Epicenter coordinates (length ``N_e``).
+    radii: Distances at which to evaluate \(C_2`` (must be finite and >= 0).
+    n: Optional periodic lattice side length.
+    method: ``'auto'`` (KD-tree for ``N_e >= 64``, else pairwise),
+      ``'tree'``, or ``'pairwise'``.
+
+  Returns:
+    ``(radii, c2)`` with ``c2`` the same shape as ``radii``. For
+    ``N_e < 2``, ``c2`` is all NaN.
+  """
+  x = np.asarray(x, dtype=float).ravel()
+  y = np.asarray(y, dtype=float).ravel()
+  if x.size != y.size:
+    raise ValueError(f'x and y must have the same length, got {x.size} vs {y.size}')
+  radii = np.asarray(radii, dtype=float).ravel()
+  if radii.size == 0:
+    return radii, np.array([], dtype=float)
+  if np.any(~np.isfinite(radii)) or np.any(radii < 0):
+    raise ValueError('radii must be finite and non-negative')
+  if method not in ('auto', 'tree', 'pairwise'):
+    raise ValueError(
+        f"method must be 'auto', 'tree', or 'pairwise', got {method!r}"
+    )
+
+  n_e = int(x.size)
+  c2 = np.full(radii.shape, np.nan, dtype=float)
+  if n_e < 2:
+    return radii.copy(), c2
+
+  pts = np.column_stack([x, y])
+  n_box = None
+  if n is not None:
+    n_box = float(n)
+    if not np.isfinite(n_box) or n_box <= 0:
+      raise ValueError(f'n must be positive, got {n}')
+    pts = np.mod(pts, n_box)
+    x = pts[:, 0]
+    y = pts[:, 1]
+
+  use_tree = method == 'tree' or (method == 'auto' and n_e >= 64)
+  if use_tree:
+    try:
+      from scipy.spatial import cKDTree
+    except ImportError:
+      if method == 'tree':
+        raise
+      use_tree = False
+
+  denom = float(n_e) * float(n_e - 1)
+  if use_tree:
+    tree = cKDTree(pts, boxsize=n_box)
+    # count_neighbors on self counts (i,i) once and (i,j)+(j,i) for i≠j.
+    # So pair_count(r) = N_e + 2 N_p(r), hence C2 = (count - N_e) / (N_e (N_e-1)).
+    for i, r in enumerate(radii):
+      count = float(tree.count_neighbors(tree, r=float(r)))
+      c2[i] = (count - float(n_e)) / denom
+  else:
+    half = 0.5 * n_box if n_box is not None else None
+    dx = x[:, None] - x[None, :]
+    dy = y[:, None] - y[None, :]
+    if half is not None:
+      dx = (dx + half) % n_box - half
+      dy = (dy + half) % n_box - half
+    pair_d = np.hypot(dx, dy)[np.triu_indices(n_e, k=1)]
+    for i, r in enumerate(radii):
+      n_p = float(np.count_nonzero(pair_d <= float(r)))
+      c2[i] = 2.0 * n_p / denom
+  return radii.copy(), c2
+
+
+def correlation_integral_c2_windows(
+    times,
+    x,
+    y,
+    delta_ts,
+    radii,
+    n=None,
+    t_center=None,
+    method='auto',
+):
+  r"""Evaluate \(C_2(r)\) for successive time spans centered at ``t_center``.
+
+  Matches Weiss et al. Fig. 2b: for each catalog time span ``Δt`` in
+  ``delta_ts``, take events in ``[t_center - Δt/2, t_center + Δt/2]`` and
+  compute the epicenter correlation integral. If ``t_center`` is None, use
+  the time of the middle catalog event (index ``N // 2``).
+
+  Returns a list of dicts with keys ``delta_t``, ``t_center``, ``n_e``,
+  ``radii``, ``c2``, and ``indices``.
+  """
+  times = np.asarray(times, dtype=float).ravel()
+  x = np.asarray(x, dtype=float).ravel()
+  y = np.asarray(y, dtype=float).ravel()
+  if not (times.size == x.size == y.size):
+    raise ValueError('times, x, and y must have the same length')
+  if times.size == 0:
+    return []
+
+  if t_center is None:
+    t_center = float(times[times.size // 2])
+  else:
+    t_center = float(t_center)
+
+  delta_ts = np.atleast_1d(np.asarray(delta_ts, dtype=float)).ravel()
+  out = []
+  for dt in delta_ts:
+    mask = events_in_time_window(times, t_center, dt)
+    idx = np.flatnonzero(mask)
+    _, c2 = epicenter_correlation_integral(
+        x[idx], y[idx], radii, n=n, method=method,
+    )
+    out.append({
+        'delta_t': float(dt),
+        't_center': t_center,
+        'n_e': int(idx.size),
+        'radii': np.asarray(radii, dtype=float).ravel().copy(),
+        'c2': c2,
+        'indices': idx,
+    })
+  return out
 
 
 # --- Yang et al. first-return statistics -------------------------------------
