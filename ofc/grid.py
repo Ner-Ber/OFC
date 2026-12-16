@@ -4,6 +4,9 @@ import abc
 import copy
 import json
 import os
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+
 import joblib
 import numpy as np
 import xarray as xr
@@ -15,6 +18,137 @@ from IPython.display import HTML, display
 
 
 _NN4_OFFSETS = np.array([[0, 1], [-1, 0], [1, 0], [0, -1]], dtype=np.int64)
+
+# ---------------------------------------------------------------------------
+# Declared model conventions + per-event instrumentation (off by default)
+# ---------------------------------------------------------------------------
+
+CAUSE_THERMAL = 'thermal_initiator'
+CAUSE_ATHERMAL = 'athermal_initiator'
+CAUSE_CASCADE = 'cascade'
+
+
+class InstrumentationUnsupported(RuntimeError):
+  """Raised when instrumentation is requested on an unsupported backend."""
+
+
+@dataclass(frozen=True)
+class InjectionSpec:
+  """Deliberate stress change outside loading and redistribution."""
+
+  reason: str
+  description: str
+  # size(site, cause, state) -> Δτ applied to that site (positive = add stress)
+  size: Optional[Callable[..., float]] = None
+
+
+@dataclass
+class ModelConventions:
+  """Declared bookkeeping rules for one OFC model class.
+
+  Tests check code against these declarations, never against a hard-coded rule.
+  Fill fields to match CURRENT behaviour exactly.
+  """
+
+  model_name: str
+  # release_amount(stress_at_release, threshold_at_release, cause) -> amount
+  release_amount: Callable[[float, float, str], float]
+  # trigger(cause) -> 'selection' | 'tau_ge_threshold' | 'tau_gt_threshold'
+  trigger: Callable[[str], str]
+  injections: tuple[InjectionSpec, ...] = ()
+  wave_update: str = 'synchronous'  # or 'sequential'
+  init_stress: dict = field(default_factory=dict)
+  dissipation_d: Optional[float] = None
+  alpha: Optional[float] = None
+  threshold_renewal: str = 'fixed'
+  allow_multi_release_per_wave: bool = False
+  # 'before_loading' | 'after_loading'
+  initiator_gap_definition: str = 'before_loading'
+  post_failure_stress: float = 0.0
+
+  def as_dict(self) -> dict:
+    return {
+        'model_name': self.model_name,
+        'wave_update': self.wave_update,
+        'init_stress': dict(self.init_stress),
+        'dissipation_d': self.dissipation_d,
+        'alpha': self.alpha,
+        'threshold_renewal': self.threshold_renewal,
+        'allow_multi_release_per_wave': self.allow_multi_release_per_wave,
+        'initiator_gap_definition': self.initiator_gap_definition,
+        'post_failure_stress': self.post_failure_stress,
+        'injections': [
+            {'reason': inj.reason, 'description': inj.description}
+            for inj in self.injections
+        ],
+        'trigger': {
+            'thermal_initiator': self.trigger(CAUSE_THERMAL),
+            'athermal_initiator': self.trigger(CAUSE_ATHERMAL),
+            'cascade': self.trigger(CAUSE_CASCADE),
+        },
+        'release_amount': 'stress_at_release (full τ_i; reset to post_failure_stress)',
+    }
+
+
+@dataclass
+class ReleaseRecord:
+  site: tuple[int, int]
+  wave_index: int  # 1-based
+  stress_at_release: float
+  threshold_at_release: float
+  amount_released: float
+  cause: str
+
+
+@dataclass
+class ThresholdRedrawRecord:
+  site: tuple[int, int]
+  old_value: float
+  new_value: float
+
+
+@dataclass
+class StressModRecord:
+  site: tuple[int, int]
+  delta_tau: float
+  reason: str
+
+
+@dataclass
+class EventInstrumentation:
+  """One event's bookkeeping log (populated only when instrument=True)."""
+
+  sum_tau_before_load: float = 0.0
+  sum_tau_after_load: float = 0.0
+  sum_tau_after_cascade: float = 0.0
+  loading_increment: float = 0.0  # uniform scalar Δτ per site
+  dt: float = 0.0
+  initiator: tuple[int, int] = (-1, -1)
+  initiator_type: str = ''
+  initiator_gap: float = float('nan')
+  releases: list = field(default_factory=list)
+  threshold_redraws: list = field(default_factory=list)
+  stress_mods: list = field(default_factory=list)
+
+  @property
+  def total_released(self) -> float:
+    return float(sum(r.amount_released for r in self.releases))
+
+  @property
+  def total_declared_injection(self) -> float:
+    return float(sum(m.delta_tau for m in self.stress_mods))
+
+
+def _release_full_stress(stress_at_release, threshold_at_release, cause):
+  """Standard OFC: release the entire site stress at slip time."""
+  del threshold_at_release, cause
+  return float(stress_at_release)
+
+
+def _trigger_ge_except_thermal(cause):
+  if cause == CAUSE_THERMAL:
+    return 'selection'
+  return 'tau_ge_threshold'
 
 try:
   import cupy as _cupy_module
@@ -236,6 +370,7 @@ class BaseGrid:
       periodic=False,
       device='cpu',
       store_failed_ij=True,
+      instrument=False,
   ):
     if m is None:
       m = n
@@ -254,6 +389,9 @@ class BaseGrid:
     self.store_every = np.inf if (
         (store_every == 0) or (store_every is None)) else store_every
     self.time = 0.0
+    self.instrument = bool(instrument)
+    self.event_log: list[EventInstrumentation] = []
+    self._current_event: Optional[EventInstrumentation] = None
     self._initialize_grid()
     self.observables = []
     self._create_cache()
@@ -272,7 +410,119 @@ class BaseGrid:
         'periodic': self.periodic,
         'device': self.device,
         'store_failed_ij': self.store_failed_ij,
+        'instrument': self.instrument,
+        'init_stress': {
+            'mode': 'uniform_unit_interval',
+            'distribution': 'U[0, 1) on full lattice; open BC then zeroed',
+        },
     }
+
+  @property
+  def conventions(self) -> ModelConventions:
+    """Model-agnostic declared conventions (override in subclasses)."""
+    return ModelConventions(
+        model_name=self.__class__.__name__,
+        release_amount=_release_full_stress,
+        trigger=_trigger_ge_except_thermal,
+        init_stress=dict(self.grid_definitions.get('init_stress', {})),
+    )
+
+  def set_instrument(self, enabled: bool) -> None:
+    """Enable/disable per-event instrumentation (CPU only)."""
+    enabled = bool(enabled)
+    if enabled and self.device == 'cuda':
+      raise InstrumentationUnsupported(
+          'Instrumentation is CPU-only; CUDA reports as unsupported '
+          '(refusing to run silently without a log).'
+      )
+    self.instrument = enabled
+    self.grid_definitions['instrument'] = self.instrument
+
+  def clear_event_log(self) -> None:
+    self.event_log.clear()
+    self._current_event = None
+
+  def _instr_sum_interior(self) -> float:
+    return float(np.sum(self.to_numpy(self._inside(self.grid))))
+
+  def _instr_begin_event(self) -> None:
+    if not self.instrument:
+      return
+    if self.device == 'cuda':
+      raise InstrumentationUnsupported(
+          'Instrumentation is CPU-only; CUDA is unsupported for this mode.'
+      )
+    self._current_event = EventInstrumentation(
+        sum_tau_before_load=self._instr_sum_interior(),
+    )
+
+  def _instr_after_load(self, loading_increment: float, dt: float) -> None:
+    ev = self._current_event
+    if ev is None:
+      return
+    ev.loading_increment = float(loading_increment)
+    ev.dt = float(dt)
+    ev.sum_tau_after_load = self._instr_sum_interior()
+
+  def _instr_log_release(
+      self,
+      x: int,
+      y: int,
+      wave_index: int,
+      stress: float,
+      threshold: float,
+      amount: float,
+      cause: str,
+  ) -> None:
+    ev = self._current_event
+    if ev is None:
+      return
+    ev.releases.append(
+        ReleaseRecord(
+            site=(int(x), int(y)),
+            wave_index=int(wave_index),
+            stress_at_release=float(stress),
+            threshold_at_release=float(threshold),
+            amount_released=float(amount),
+            cause=str(cause),
+        )
+    )
+
+  def _instr_log_threshold_redraw(
+      self, x: int, y: int, old: float, new: float
+  ) -> None:
+    ev = self._current_event
+    if ev is None:
+      return
+    ev.threshold_redraws.append(
+        ThresholdRedrawRecord(
+            site=(int(x), int(y)),
+            old_value=float(old),
+            new_value=float(new),
+        )
+    )
+
+  def _instr_log_stress_mod(
+      self, x: int, y: int, delta_tau: float, reason: str
+  ) -> None:
+    ev = self._current_event
+    if ev is None:
+      return
+    ev.stress_mods.append(
+        StressModRecord(
+            site=(int(x), int(y)),
+            delta_tau=float(delta_tau),
+            reason=str(reason),
+        )
+    )
+
+  def _instr_end_event(self) -> None:
+    ev = self._current_event
+    if ev is None:
+      return
+    ev.sum_tau_after_cascade = self._instr_sum_interior()
+    self.event_log.append(ev)
+    self._current_event = None
 
   @staticmethod
   def _normalize_device(device):
@@ -615,6 +865,7 @@ class NNCoulombFrictionGrid(BaseGrid):
     dt = self._drive()
     topple_stats = self._topple()
     self.time += dt
+    self._instr_end_event()
     observables = {
         'dt': dt,
         't': self.time,
@@ -632,9 +883,11 @@ class NNCoulombFrictionGrid(BaseGrid):
     return observables
 
   def _drive(self):
+    self._instr_begin_event()
     self.grid += self.increment
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
+    self._instr_after_load(self.increment, 1.0)
     return 1.0
 
   def _active_mask(self):
@@ -737,11 +990,15 @@ class NNCoulombFrictionGrid(BaseGrid):
     released_stress = 0.0
     number_of_iterations = 0
     initiator_x = initiator_y = -1
+    log = self.instrument and self._current_event is not None
 
     active_sites = self._active_mask()
     if bool(active_sites.any()):
       first = xp.stack(xp.where(active_sites), axis=1)[0]
       initiator_x, initiator_y = int(first[0]), int(first[1])
+      if log:
+        self._current_event.initiator = (initiator_x, initiator_y)
+        self._current_event.initiator_type = CAUSE_ATHERMAL
 
     while bool(active_sites.any()):
       indices = xp.stack(xp.where(active_sites), axis=1)
@@ -749,6 +1006,21 @@ class NNCoulombFrictionGrid(BaseGrid):
       ys = indices[:, 1]
       stresses = self.grid[xs, ys].copy()
       released_stress += float(stresses.sum())
+      if log:
+        th_vals = self.threshold[xs, ys]
+        wave = number_of_iterations + 1
+        for i in range(int(xs.shape[0])):
+          xi, yi = int(xs[i]), int(ys[i])
+          stress_i = float(stresses[i])
+          th_i = float(th_vals[i])
+          if wave == 1 and (xi, yi) == (initiator_x, initiator_y):
+            cause = CAUSE_ATHERMAL
+          else:
+            cause = CAUSE_CASCADE
+          amount = self.conventions.release_amount(stress_i, th_i, cause)
+          self._instr_log_release(
+              xi, yi, wave, stress_i, th_i, amount, cause
+          )
       self.grid[xs, ys] = 0.0
       failed_once[xs, ys] = True
       releases[xs, ys] += 1
@@ -801,19 +1073,45 @@ class NNCoulombFrictionGrid(BaseGrid):
     self.grid *= 0.9 * self.f_s
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
+    self.grid_definitions['init_stress'] = {
+        'mode': 'scaled_unit_interval',
+        'distribution': f'U[0, 1) * 0.9 * f_s (f_s={self.f_s})',
+        'scale': 0.9 * self.f_s,
+    }
+
+  @property
+  def conventions(self) -> ModelConventions:
+    d = None if self.alpha_bulk is None else (1.0 - 4.0 * float(self.alpha_bulk))
+    return ModelConventions(
+        model_name=self.__class__.__name__,
+        release_amount=_release_full_stress,
+        trigger=lambda cause: 'tau_ge_threshold',
+        injections=(),
+        wave_update='synchronous',
+        init_stress=dict(self.grid_definitions.get('init_stress', {})),
+        dissipation_d=d,
+        alpha=float(self.alpha_bulk),
+        threshold_renewal='fixed',
+        allow_multi_release_per_wave=False,
+        initiator_gap_definition='before_loading',
+        post_failure_stress=0.0,
+    )
 
 
 class NNCoulombFrictionCountTime(NNCoulombFrictionGrid):
   """Event-driven OFC: advance time to the next threshold crossing."""
 
   def _drive(self):
+    self._instr_begin_event()
     interior = self._inside(self.grid)
     thresholds = self._inside(self.threshold)
     gaps = thresholds - interior
     if gaps.size == 0:
+      self._instr_after_load(0.0, 0.0)
       return 0.0
     min_gap = float(gaps.min())
     if min_gap < 0:
+      self._instr_after_load(0.0, 0.0)
       return 0.0
     if self.increment == 0:
       raise ValueError('increment must be > 0 for event-time driving')
@@ -821,6 +1119,7 @@ class NNCoulombFrictionCountTime(NNCoulombFrictionGrid):
     self.grid = self.grid + min_gap
     if not self.periodic:
       self._clean_boundary_inplace(self.grid, 0.0)
+    self._instr_after_load(min_gap, dt)
     return dt
 
 
@@ -867,6 +1166,49 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'delta_th': self.delta_th,
         'fast_cuda': self.fast_cuda,
     })
+    if self.anneal_thresholds:
+      self.grid_definitions['init_stress'] = {
+          'mode': 'scaled_unit_interval_then_optional_runner_override',
+          'distribution': (
+              f'grid ctor: U[0,1)*0.9*f_s; thresholds ~ N(f_s, delta_th) '
+              f'redrawn while <=0 (delta_th={self.delta_th})'
+          ),
+          'scale': 0.9 * self.f_s,
+          'note': (
+              'scripts/run_thermal_ofc.apply_init_stress may replace the '
+              'stress field with init_stress in {random, zero, weiss}'
+          ),
+      }
+
+  @property
+  def conventions(self) -> ModelConventions:
+    """CURRENT ThermalOFCGrid behaviour (Weiss-style; no raise-to-τ_th).
+
+    Thermal initiators fail via ``_fail_mask_wave0`` while remaining at their
+    post-loading stress τ_i (possibly ≪ τ_th). Release amount is always τ_i
+    at slip. ``initiator_gap`` is the gap *before* this step's loading.
+    No deliberate stress injections outside loading / redistribution.
+    """
+    d = None if self.alpha_bulk is None else (1.0 - 4.0 * float(self.alpha_bulk))
+    renewal = (
+        f'annealed_gaussian(mean=f_s, std=delta_th={self.delta_th})'
+        if self.anneal_thresholds
+        else 'fixed'
+    )
+    return ModelConventions(
+        model_name=self.__class__.__name__,
+        release_amount=_release_full_stress,
+        trigger=_trigger_ge_except_thermal,
+        injections=(),  # raise-to-τ_th was removed; do not declare it
+        wave_update='synchronous',
+        init_stress=dict(self.grid_definitions.get('init_stress', {})),
+        dissipation_d=d,
+        alpha=float(self.alpha_bulk),
+        threshold_renewal=renewal,
+        allow_multi_release_per_wave=False,
+        initiator_gap_definition='before_loading',
+        post_failure_stress=0.0,
+    )
 
   def _gaps(self):
     return self.threshold - self.grid
@@ -952,6 +1294,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     return float(dt), int(xs[choice]), int(ys[choice])
 
   def _drive(self):
+    self._instr_begin_event()
     gaps = self._gaps()
     dt_ath, x_ath, y_ath = self._athermal_dt_and_site(gaps=gaps)
     dt_th, x_th, y_th = self._thermal_dt_and_site(gaps=gaps)
@@ -976,6 +1319,13 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     # redistributes (1 − d) τ_i at slip. Wave 0 fails this site via
     # ``_fail_mask_wave0`` even when still sub-threshold.
     self._set_initiator(xi, yi, initiator_type, initiator_gap)
+    if self._current_event is not None:
+      self._current_event.initiator = (int(xi), int(yi))
+      self._current_event.initiator_type = (
+          CAUSE_THERMAL if initiator_type == 'thermal' else CAUSE_ATHERMAL
+      )
+      self._current_event.initiator_gap = float(initiator_gap)
+    self._instr_after_load(d_load, dt)
     return dt
 
   def _set_initiator(self, x, y, initiator_type, gap):
@@ -1042,7 +1392,17 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     n_sites = int(xs.shape[0])
     if n_sites == 0:
       return
-    self.threshold[xs, ys] = self._sample_thresholds(n_sites)
+    log = self.instrument and self._current_event is not None
+    if log:
+      old_vals = self.to_numpy(self.threshold[xs, ys]).copy()
+    new_vals = self._sample_thresholds(n_sites)
+    self.threshold[xs, ys] = new_vals
+    if log:
+      new_np = self.to_numpy(new_vals)
+      for i in range(n_sites):
+        self._instr_log_threshold_redraw(
+            int(xs[i]), int(ys[i]), float(old_vals[i]), float(new_np[i])
+        )
 
   def _can_use_fast_cuda(self):
     if not (
@@ -1099,6 +1459,10 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     pool (statistically identical i.i.d. annealed thresholds, not bit-identical
     to per-wave host RNG draws).
     """
+    if self.instrument:
+      raise InstrumentationUnsupported(
+          'Instrumentation is CPU-only; fast CUDA topple is unsupported.'
+      )
     xp = self.xp
     if not self.grid.flags.c_contiguous or self.grid.dtype != xp.float64:
       self.grid = xp.ascontiguousarray(self.grid, dtype=xp.float64)
@@ -1237,6 +1601,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     releases = xp.zeros_like(self.grid, dtype=xp.int64)
     released_stress = 0.0
     number_of_iterations = 0
+    log = self.instrument and self._current_event is not None
 
     initiator_x = self._initiator_x
     initiator_y = self._initiator_y
@@ -1254,6 +1619,24 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       # Weiss: redistribute (1-d) τ_i using the stress at slip time.
       stresses = self.grid[xs, ys].copy()
       released_stress += float(stresses.sum())
+      if log:
+        th_vals = self.threshold[xs, ys]
+        wave = number_of_iterations + 1
+        for i in range(int(xs.shape[0])):
+          xi, yi = int(xs[i]), int(ys[i])
+          stress_i = float(stresses[i])
+          th_i = float(th_vals[i])
+          if wave == 1 and (xi, yi) == (initiator_x, initiator_y):
+            if initiator_type == 'thermal':
+              cause = CAUSE_THERMAL
+            else:
+              cause = CAUSE_ATHERMAL
+          else:
+            cause = CAUSE_CASCADE
+          amount = self.conventions.release_amount(stress_i, th_i, cause)
+          self._instr_log_release(
+              xi, yi, wave, stress_i, th_i, amount, cause
+          )
       self.grid[xs, ys] = 0.0
       failed_once[xs, ys] = True
       releases[xs, ys] += 1
