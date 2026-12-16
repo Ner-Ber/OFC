@@ -17,6 +17,23 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 
 ## Open
 
+### `ofc-invariant-test-suite`
+- **Status:** in_progress
+- **Added:** 2026-12-16
+- **Updated:** 2026-12-16
+- **Goal:** Model-agnostic invariant / validation test suite (instrumentation + declared conventions, Tier 0–2 pytest, Tier 3 `validate_run.py`) that catches bookkeeping bugs without hard-coding one release rule.
+- **Context:** Spec in the session that added this item. Instrumentation (`instrument=True`, CPU-only) and `ModelConventions` live on grid classes in `ofc/grid.py`. `reconstruct_mean_stress` in `ofc/output_statistics.py` is the only allowed catalog mean-stress rebuild. Known historical bugs (thermal raise-to-τ_th; silent zero init; pair_corr omitting injection) are covered as pass/xfail against *current* declarations — do not weaken tests.
+- **Acceptance:**
+  - Tier 0 hand-computed toppling cases; Tier 1 exact invariants; Tier 2 stochastic (marked `slow`); Tier 3 `scripts/validate_run.py`.
+  - `docs/TESTING.md` lists each property and how to run tiers.
+  - Report declared conventions, pass/fail/xfail, runtime; new bugs reported not silently fixed.
+  - Do not mark done until user approves close.
+- **Key paths:**
+  - `ofc/grid.py` (conventions, instrumentation)
+  - `ofc/output_statistics.py` (`reconstruct_mean_stress`)
+  - `tests/test_tier0_basic_toppling.py`, `tests/test_tier1_invariants.py`, `tests/test_tier2_stochastic.py`
+  - `scripts/validate_run.py`, `docs/TESTING.md`
+
 ### `pair-correlation-g-r-tau`
 - **Status:** in_progress
 - **Added:** 2026-03-16
