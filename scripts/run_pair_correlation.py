@@ -5,6 +5,7 @@ Subcommands:
   index    — run_index.csv, coverage + pair-count tables, plateau plots
   one-run  — mid-grid (or chosen) run: g(r,τ), figures, t_start×2 sensitivity
   fig2b    — Weiss Fig. 2b C₂ on L=2000 paper cache (after helper audit)
+  grid     — parallel analysis over run_index with shared bins + summaries
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import argparse
 import json
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import numpy as np
@@ -25,17 +27,20 @@ if str(ROOT) not in sys.path:
 from analysis.pair_corr_figures import (
     audit_c2_helper,
     plot_c2_fig2b,
+    plot_grid_summaries,
     plot_run_figures,
     plot_sensitivity_overlay,
 )
 from analysis.pair_correlation import (
     analyze_run,
+    build_shared_bins,
     coverage_table,
     index_runs,
     load_catalog,
     load_config,
     pair_count_table,
     save_pair_corr_npz,
+    xi_at_targets,
 )
 
 
@@ -249,6 +254,184 @@ def cmd_fig2b(args: argparse.Namespace) -> int:
   return 0
 
 
+def _process_one_grid_run(payload: dict) -> dict:
+  """Worker: analyze one run with shared bins; return summary row only."""
+  row = payload['row']
+  cfg = payload['cfg']
+  shared = payload['shared']
+  run_root = Path(payload['run_root'])
+  make_figs = bool(payload['make_figs'])
+  force = bool(payload['force'])
+  run_id = str(row['run_id'])
+  out_dir = run_root / run_id
+  npz_path = out_dir / 'pair_corr.npz'
+
+  base = {
+      'run_id': run_id,
+      'theta': float(row['theta']),
+      'd': float(row['d']),
+      'path': str(row['path']),
+      'i_start': int(row['i_start']) if pd.notna(row['i_start']) else 0,
+      'ok': False,
+      'error': '',
+      'wall_s': np.nan,
+  }
+  tau_min_run = max(float(row.get('tau_min_ulp', 1.0) or 1.0), 1.0)
+  tau_max_run = float(row.get('tau_max', np.nan))
+  if not (np.isfinite(tau_max_run) and tau_max_run > tau_min_run):
+    base['error'] = f'tau_max={tau_max_run} <= tau_min={tau_min_run}'
+    return base
+
+  try:
+    reused = False
+    out = None
+    wall = float('nan')
+    if npz_path.is_file() and not force:
+      z = np.load(npz_path, allow_pickle=False)
+      te = np.asarray(z['tau_edges'], dtype=float)
+      re = np.asarray(z['r_edges'], dtype=float)
+      if (te.shape == shared['tau_edges'].shape
+          and re.shape == shared['r_edges'].shape
+          and np.allclose(te, shared['tau_edges'], rtol=0, atol=0)
+          and np.allclose(re, shared['r_edges'], rtol=0, atol=0)):
+        out = {k: z[k] for k in z.files}
+        tau_star = {}
+        for k in list(out.keys()):
+          if k.startswith('tau_star_r'):
+            rkey = float(k.replace('tau_star_r', ''))
+            tau_star[rkey] = float(out[k])
+        out['tau_star'] = tau_star
+        reused = True
+    if out is None:
+      cat = load_catalog(row['path'], params=None)
+      i_start = base['i_start']
+      t0 = time.time()
+      out = analyze_run(
+          cat, config=cfg, i_start=i_start,
+          r_edges=shared['r_edges'],
+          r_centers=shared['r_centers'],
+          n_sites=shared['n_sites'],
+          tau_edges=shared['tau_edges'],
+      )
+      wall = time.time() - t0
+      out_dir.mkdir(parents=True, exist_ok=True)
+      save_pair_corr_npz(out, npz_path)
+      if make_figs:
+        plot_run_figures(out, out_dir / 'figures', run_id=run_id)
+
+    xi = np.asarray(out['xi'], dtype=float)
+    tau_edges = np.asarray(out['tau_edges'], dtype=float)
+    xi_cols = xi_at_targets(xi, tau_edges, targets=(1e8, 1e10, 1e12))
+    row_out = {
+        **base,
+        'ok': True,
+        'wall_s': wall,
+        'reused_npz': reused,
+        'N': int(out.get('N', -1)),
+        'T': float(out.get('T', np.nan)),
+        'S': float(out.get('S', np.nan)),
+        'tau_cut': float(out.get('tau_cut', np.nan)),
+        'reaches_tau_cut': bool(out.get('reaches_tau_cut', False)),
+        'c_omori': float(out.get('c_omori', np.nan)),
+        't_load': float(out.get('t_load', np.nan)),
+        'stationarity_flag': bool(out.get('stationarity_flag', False)),
+        'xi_flag': bool(out.get('xi_flag', False)),
+        'large_rupture_flag': bool(out.get('large_rupture_flag', False)),
+        'time_source': str(out.get('time_source', '')),
+        **xi_cols,
+    }
+    for r, v in (out.get('tau_star') or {}).items():
+      row_out[f'tau_star_r{float(r):g}'] = float(v) if np.isfinite(v) else np.nan
+    # Curves for overlays (kept small)
+    tau_m = 0.5 * (tau_edges[:-1] + tau_edges[1:])
+    row_out['_xi_curve'] = xi
+    row_out['_R_curve'] = np.asarray(out['R'], dtype=float)
+    row_out['_tau_mid'] = tau_m
+    return row_out
+  except Exception as exc:  # noqa: BLE001 — grid must continue
+    base['error'] = f'{type(exc).__name__}: {exc}'
+    base['traceback'] = traceback.format_exc(limit=5)
+    return base
+
+
+def cmd_grid(args: argparse.Namespace) -> int:
+  cfg = load_config(Path(args.config) if args.config else None)
+  index_csv = Path(args.index_csv) if args.index_csv else ROOT / 'results' / 'run_index.csv'
+  df = pd.read_csv(index_csv)
+  run_root = Path(args.run_root) if args.run_root else ROOT / 'results' / 'pair_corr'
+  grid_dir = Path(args.grid_dir) if args.grid_dir else run_root / 'grid'
+  grid_dir.mkdir(parents=True, exist_ok=True)
+
+  shared = build_shared_bins(df, config=cfg)
+  np.savez_compressed(
+      grid_dir / 'shared_bins.npz',
+      r_edges=shared['r_edges'],
+      r_centers=shared['r_centers'],
+      n_sites=shared['n_sites'],
+      tau_edges=shared['tau_edges'],
+      L=shared['L'],
+      tau_min=shared['tau_min'],
+      tau_max=shared['tau_max'],
+  )
+  print(f'shared bins: L={shared["L"]}  '
+        f'n_r={len(shared["r_centers"])}  n_tau={len(shared["tau_edges"])-1}  '
+        f'tau∈[{shared["tau_min"]:.3g}, {shared["tau_max"]:.3g}]')
+  print(f'runs: {len(df)}  n_jobs={args.n_jobs}  out={run_root}  grid={grid_dir}')
+
+  payloads = []
+  for _, row in df.iterrows():
+    payloads.append({
+        'row': row.to_dict(),
+        'cfg': cfg,
+        'shared': shared,
+        'run_root': str(run_root),
+        'make_figs': not args.no_figs,
+        'force': bool(args.force),
+    })
+
+  t0 = time.time()
+  if int(args.n_jobs) == 1:
+    results = [_process_one_grid_run(p) for p in payloads]
+  else:
+    from joblib import Parallel, delayed
+    results = Parallel(n_jobs=int(args.n_jobs), verbose=10)(
+        delayed(_process_one_grid_run)(p) for p in payloads
+    )
+  wall = time.time() - t0
+  print(f'grid wall: {wall:.1f}s')
+
+  xi_overlays, R_overlays = [], []
+  rows = []
+  for r in results:
+    curve_xi = r.pop('_xi_curve', None)
+    curve_R = r.pop('_R_curve', None)
+    tau_mid = r.pop('_tau_mid', None)
+    r.pop('traceback', None)
+    rows.append(r)
+    if r.get('ok') and curve_xi is not None and tau_mid is not None:
+      lab = rf'θ={r["theta"]:g}, d={r["d"]:g}'
+      xi_overlays.append({'tau': tau_mid, 'xi': curve_xi, 'label': lab})
+      R_overlays.append({'tau': tau_mid, 'R': curve_R, 'label': lab})
+
+  summary = pd.DataFrame(rows)
+  summary_path = grid_dir / 'summary.csv'
+  summary.to_csv(summary_path, index=False)
+  n_ok = int(summary['ok'].sum()) if 'ok' in summary.columns else 0
+  print(f'summary: {n_ok}/{len(summary)} ok → {summary_path}')
+  if n_ok < len(summary):
+    bad = summary.loc[~summary['ok'], ['run_id', 'theta', 'd', 'error']]
+    print(bad.to_string(index=False))
+
+  paths = plot_grid_summaries(
+      summary, grid_dir / 'figures',
+      xi_overlays=xi_overlays, R_overlays=R_overlays,
+  )
+  for k, p in paths.items():
+    print(f'  grid fig {k}: {p}')
+  print(f'Done grid → {grid_dir}')
+  return 0 if n_ok == len(summary) else 1
+
+
 class pd_options:
   def __enter__(self):
     self._ctx = pd.option_context(
@@ -288,6 +471,16 @@ def build_parser() -> argparse.ArgumentParser:
   f2.add_argument('--config', default=None)
   f2.add_argument('--out-dir', default=None)
   f2.set_defaults(func=cmd_fig2b)
+
+  gr = sub.add_parser('grid', help='Parallel analysis over full run_index')
+  gr.add_argument('--index-csv', default=None)
+  gr.add_argument('--config', default=None)
+  gr.add_argument('--run-root', default=None, help='Per-run dirs (default results/pair_corr)')
+  gr.add_argument('--grid-dir', default=None, help='Summaries (default results/pair_corr/grid)')
+  gr.add_argument('--n-jobs', type=int, default=4)
+  gr.add_argument('--force', action='store_true', help='Recompute even if npz exists')
+  gr.add_argument('--no-figs', action='store_true', help='Skip per-run figures')
+  gr.set_defaults(func=cmd_grid)
 
   return p
 

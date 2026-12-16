@@ -19,7 +19,7 @@ import json
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 import joblib
 import numpy as np
@@ -295,6 +295,7 @@ def load_catalog(
   v = float(params['v_plate'])
   td_abs = catalog_time_diagnostics(t_abs)
   td_used = catalog_time_diagnostics(t)
+  init_stress = params.get('init_stress', 'zero')
   meta = {
       'path': str(digest_dir),
       'phase': phase,
@@ -307,6 +308,7 @@ def load_catalog(
       'omega0': om,
       'K': weiss_K(d),
       'loading_rate': loading_rate(d, v),
+      'init_stress': init_stress,
       'n_events_raw': int(len(frame)),
       't_phys_start': float(t_phys[0]) if len(t_phys) else float('nan'),
       't_phys_end': float(t_phys[-1]) if len(t_phys) else float('nan'),
@@ -646,6 +648,8 @@ def index_runs(
         'v': cat.meta['v'],
         'L': cat.meta['L'],
         'seed': cat.meta['seed'],
+        # Old params.json omit the key; those runs used a zeroed lattice.
+        'init_stress': params.get('init_stress', 'zero'),
         'N_events_raw': cat.n_events,
         'N_events': N,
         'i_start': i0,
@@ -986,6 +990,7 @@ def estimate_g_rt(
     ref_slice: Optional[tuple[int, int]] = None,
     rate_N: Optional[int] = None,
     rate_T: Optional[float] = None,
+    tau_max_search: Optional[float] = None,
 ) -> dict:
   """Forward pair estimator g[k,l] = H[k,l] / E[k,l].
 
@@ -1027,6 +1032,8 @@ def estimate_g_rt(
   T_rate = float(rate_T) if rate_T is not None else T
   lam = N_rate / T_rate
   tau_max = float(tau_edges[-1])
+  if tau_max_search is not None:
+    tau_max = min(tau_max, float(tau_max_search))
 
   i0, i1 = (0, N) if ref_slice is None else (int(ref_slice[0]), int(ref_slice[1]))
   i0 = max(0, i0)
@@ -1060,6 +1067,7 @@ def estimate_g_rt(
 
 def jackknife_g_rt(
     t, x, y, *, L, r_edges, tau_edges, n_sites=None, e_min=20.0, K=8,
+    tau_max_search: Optional[float] = None,
 ) -> dict:
   """Reference-time chunk jackknife for g(r,tau).
 
@@ -1083,6 +1091,7 @@ def jackknife_g_rt(
         t, x, y, L=L, r_edges=r_edges, tau_edges=tau_edges, n_sites=n_sites,
         e_min=e_min, ref_slice=(int(edges[c]), int(edges[c + 1])),
         rate_N=N, rate_T=float(t[-1] - t[0]),
+        tau_max_search=tau_max_search,
     ))
 
   H = sum(c['H'] for c in chunks)
@@ -1108,7 +1117,8 @@ def jackknife_g_rt(
       g_c = np.where(E_c >= float(e_min), H_c / E_c, np.nan)
     g_loo.append(g_c)
   g_loo = np.stack(g_loo, axis=0)
-  g_bar = np.nanmean(g_loo, axis=0)
+  with np.errstate(all='ignore'):
+    g_bar = np.nanmean(g_loo, axis=0)
   # jackknife SE
   with np.errstate(invalid='ignore'):
     g_se = np.sqrt(
@@ -1380,14 +1390,92 @@ def prepare_catalog_for_analysis(cat: Catalog, i_start: int) -> Catalog:
   )
 
 
+def build_shared_bins(
+    index_df: 'pd.DataFrame',
+    *,
+    config: Optional[Mapping[str, Any]] = None,
+) -> dict:
+  """Common r/τ edges for grid comparison (same L assumed).
+
+  ``tau_min`` = min over runs of max(ulp-based floor, 1 t0);
+  ``tau_max`` = max over runs of T/10. Runs with tau_max <= tau_min are
+  excluded from the range (still listed in the index for skip logging).
+  """
+  cfg = dict(config) if config is not None else load_config()
+  r_cfg = cfg.get('r', {})
+  tau_cfg = cfg.get('tau', {})
+  L_vals = sorted({int(x) for x in index_df['L'].dropna().unique()})
+  if len(L_vals) != 1:
+    raise ValueError(f'grid requires a single L; got {L_vals}')
+  L = L_vals[0]
+  bins = build_r_bins(
+      L,
+      exact_shell_n_max=int(r_cfg.get('exact_shell_n_max', 100)),
+      log_bins_per_decade=int(r_cfg.get('log_bins_per_decade', 10)),
+  )
+  n_sites = n_sites_for_bins(L, bins['r_edges'])
+
+  tau_mins, tau_maxs = [], []
+  for _, row in index_df.iterrows():
+    tmin = max(float(row.get('tau_min_ulp', 1.0) or 1.0), 1.0)
+    tmax = float(row.get('tau_max', np.nan))
+    if np.isfinite(tmax) and tmax > tmin:
+      tau_mins.append(tmin)
+      tau_maxs.append(tmax)
+  if not tau_mins:
+    raise RuntimeError('no runs with valid tau_max > tau_min for shared bins')
+  tau_min = float(min(tau_mins))
+  tau_max = float(max(tau_maxs))
+  tau_edges = build_tau_bins(
+      tau_min, tau_max,
+      bins_per_decade=int(tau_cfg.get('bins_per_decade', 8)),
+  )
+  return {
+      'L': L,
+      'r_edges': bins['r_edges'],
+      'r_centers': bins['r_centers'],
+      'n_sites': n_sites,
+      'tau_edges': tau_edges,
+      'tau_min': tau_min,
+      'tau_max': tau_max,
+  }
+
+
+def xi_at_targets(
+    xi: np.ndarray,
+    tau_edges: np.ndarray,
+    targets: Sequence[float] = (1e8, 1e10, 1e12),
+) -> dict[str, float]:
+  """Nearest-bin ξ(τ) for reporting; NaN if that lag is unavailable."""
+  tau_m = 0.5 * (tau_edges[:-1] + tau_edges[1:])
+  xi = np.asarray(xi, dtype=float)
+  out = {}
+  for tgt in targets:
+    k = int(np.argmin(np.abs(tau_m - float(tgt))))
+    val = float(xi[k]) if np.isfinite(xi[k]) else float('nan')
+    # Reject if nearest bin is more than half a decade away
+    if np.isfinite(tau_m[k]) and abs(np.log10(tau_m[k] / float(tgt))) > 0.5:
+      val = float('nan')
+    out[f'xi_tau_{tgt:.0e}'] = val
+  return out
+
+
 def analyze_run(
     cat: Catalog,
     *,
     config: Optional[Mapping[str, Any]] = None,
     i_start: int = 0,
     K: Optional[int] = None,
+    r_edges: Optional[np.ndarray] = None,
+    r_centers: Optional[np.ndarray] = None,
+    n_sites: Optional[np.ndarray] = None,
+    tau_edges: Optional[np.ndarray] = None,
 ) -> dict:
-  """Full forward g(r,tau) + derived quantities for one catalog."""
+  """Full forward g(r,tau) + derived quantities for one catalog.
+
+  Optional shared ``r_edges`` / ``tau_edges`` keep arrays aligned across a
+  grid. Tau bins with ``tau_b > T/10`` are masked (NaN), never dropped.
+  """
   cfg = dict(config) if config is not None else load_config()
   est = cfg.get('estimator', {})
   r_cfg = cfg.get('r', {})
@@ -1397,38 +1485,63 @@ def analyze_run(
   ss = prepare_catalog_for_analysis(cat, i_start)
   L = int(ss.meta['L'])
   td = catalog_time_diagnostics(ss.t)
-  tau_min = max(float(td['tau_min_ulp']), 1.0)  # at least 1 t0
+  tau_min_run = max(float(td['tau_min_ulp']), 1.0)  # at least 1 t0
   T = float(ss.t[-1] - ss.t[0])
-  tau_max = T / 10.0
-  if not (tau_max > tau_min):
+  tau_max_run = T / 10.0
+  if not (tau_max_run > tau_min_run):
     raise RuntimeError(
-        f'tau_max={tau_max} <= tau_min={tau_min}; catalog too short / tied'
+        f'tau_max={tau_max_run} <= tau_min={tau_min_run}; catalog too short / tied'
     )
 
-  bins = build_r_bins(
-      L,
-      exact_shell_n_max=int(r_cfg.get('exact_shell_n_max', 100)),
-      log_bins_per_decade=int(r_cfg.get('log_bins_per_decade', 10)),
-  )
-  n_sites = n_sites_for_bins(L, bins['r_edges'])
-  tau_edges = build_tau_bins(
-      tau_min, tau_max, bins_per_decade=int(tau_cfg.get('bins_per_decade', 8)),
-  )
-  # Mask tau bins beyond T/10 already satisfied by construction
+  if r_edges is None or r_centers is None or n_sites is None:
+    bins = build_r_bins(
+        L,
+        exact_shell_n_max=int(r_cfg.get('exact_shell_n_max', 100)),
+        log_bins_per_decade=int(r_cfg.get('log_bins_per_decade', 10)),
+    )
+    r_edges = bins['r_edges']
+    r_centers = bins['r_centers']
+    n_sites = n_sites_for_bins(L, r_edges)
+  else:
+    r_edges = np.asarray(r_edges, dtype=float)
+    r_centers = np.asarray(r_centers, dtype=float)
+    n_sites = np.asarray(n_sites, dtype=float)
+
+  if tau_edges is None:
+    tau_edges = build_tau_bins(
+        tau_min_run, tau_max_run,
+        bins_per_decade=int(tau_cfg.get('bins_per_decade', 8)),
+    )
+  else:
+    tau_edges = np.asarray(tau_edges, dtype=float)
 
   K_use = int(K if K is not None else jk.get('K', 8))
+  # Cap partner search at this run's T/10 so shared long edges do not
+  # inflate work on short catalogs (bins beyond stay empty → masked).
   out = jackknife_g_rt(
       ss.t, ss.x, ss.y, L=L,
-      r_edges=bins['r_edges'], tau_edges=tau_edges, n_sites=n_sites,
+      r_edges=r_edges, tau_edges=tau_edges, n_sites=n_sites,
       e_min=float(est.get('e_min', 20)), K=K_use,
+      tau_max_search=tau_max_run,
   )
+  # Mask lag bins beyond this run's T/10 (shared grid alignment).
+  beyond = tau_edges[1:] > tau_max_run + 1e-15
+  if np.any(beyond):
+    out['g'][:, beyond] = np.nan
+    out['g_se'][:, beyond] = np.nan
+    out['mask'][:, beyond] = False
+    out['E'][:, beyond] = np.nan
+    out['H'][:, beyond] = np.nan
+    out['N_ref'][beyond] = np.nan
+
   R = excess_rate_R(out['H'], out['E'], out['N_ref'], tau_edges)
+  R = np.where(beyond, np.nan, R) if np.any(beyond) else R
   xi = correlation_length_xi(
-      out['g'], bins['r_centers'], n_sites, out['mask'],
+      out['g'], r_centers, n_sites, out['mask'],
       se=out['g_se'], se_factor=float(est.get('xi_noise_se_factor', 2.0)),
   )
   tau_star = tau_star_from_g(
-      out['g'], out['g_se'], out['mask'], bins['r_centers'], tau_edges,
+      out['g'], out['g_se'], out['mask'], r_centers, tau_edges,
       targets=(0, 1, 10, 100),
       epsilon=float(est.get('epsilon_tau_star', 0.1)),
       se_factor=float(est.get('xi_noise_se_factor', 2.0)),
@@ -1448,9 +1561,9 @@ def analyze_run(
   elif np.isfinite(c):
     tau_cut = float(rc.get('multiple_of_c', 10.0)) * c
   else:
-    tau_cut = tau_max  # athermal: use full analysis range
-  reaches_cut = tau_max >= tau_cut - 1e-15
-  S = clustering_strength_S(R, tau_edges, min(tau_cut, tau_max))
+    tau_cut = tau_max_run  # athermal: use full analysis range
+  reaches_cut = tau_max_run >= tau_cut - 1e-15
+  S = clustering_strength_S(R, tau_edges, min(tau_cut, tau_max_run))
 
   xi_flag = bool(np.nanmax(xi) > float(est.get('xi_flag_frac_L', 0.125)) * L) if np.any(np.isfinite(xi)) else False
   max_av = int(ss.meta.get('max_avalanche_size', 0) or 0)
@@ -1460,7 +1573,7 @@ def analyze_run(
   large_rupture = max_av >= float(est.get('large_rupture_frac', 0.25)) * L * L
 
   out.update({
-      'r_centers': bins['r_centers'],
+      'r_centers': r_centers,
       'R': R,
       'xi': xi,
       'tau_star': tau_star,
@@ -1469,8 +1582,8 @@ def analyze_run(
       'reaches_tau_cut': reaches_cut,
       'c_omori': c,
       't_load': t_load,
-      'tau_min': tau_min,
-      'tau_max': tau_max,
+      'tau_min': tau_min_run,
+      'tau_max': tau_max_run,
       'i_start': int(i_start),
       'time_source': ss.meta.get('time_source'),
       'time_source_note': ss.meta.get('time_source_note'),

@@ -20,18 +20,18 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 ### `pair-correlation-g-r-tau`
 - **Status:** in_progress
 - **Added:** 2026-03-16
-- **Updated:** 2026-03-16
+- **Updated:** 2026-12-16
 - **Goal:** Lattice-exact space–time pair correlation \(g(r,\tau)\) across the \((\theta,d)\) sweep, with mean-stress plateau steady-state cuts, derived \(\xi\), \(\tau^*\), \(R\), \(S\), \(A_m\), C₂ validation, and null tests.
-- **Context:** Catalogs live under `results/thermal_dissipation_sweep/n512_ev200000_seed0/manifest.json` → `results/thermal_ofc/<digest>/`. New code in top-level `analysis/` (not `ofc/` simulation). **M1–M2 done.** **M3:** mid-grid `a0p245_d0p02_th0p000138` → `results/pair_corr/<run_id>/`; sensitivity (half-SS fallback); Fig. 2b on L=2000 paper cache `results/pair_corr/fig2b_L2000/` (C2 pairwise≡tree; explicit time midpoint). Panel (f) m-conditioned ± not yet. Stationarity/xi/large-rupture flags raised on mid-grid run — inspect before full grid.
+- **Context:** Catalogs live under `results/thermal_dissipation_sweep/n512_ev200000_seed0/manifest.json` → `results/thermal_ofc/<digest>/`. New code in top-level `analysis/` (not `ofc/` simulation). **M1–M4 implemented.** Grid: `python scripts/run_pair_correlation.py grid --n-jobs 4` → 29/30 ok (~6 min); skipped `a0p24999_d4e-05_th0p003` (`tau_max=1.2 <= tau_min=400`). Outputs under `results/pair_corr/<run_id>/` + `results/pair_corr/grid/{summary.csv,shared_bins.npz,figures/}`. Notebook section 5 in `phase_space_d_theta_scan.ipynb`. Panel (f) m-conditioned ± still optional. A few $(d,\theta)$ cells show huge $S$ (athermal / high-$\theta$ edges) — worth inspecting before physics claims.
 - **Acceptance:**
   - Milestone 4: full grid + notebook section in `scripts/phase_space_d_theta_scan.ipynb`; optional panel (f).
   - Do not mark done until user approves close.
 - **Key paths:**
-  - `analysis/pair_correlation.py`, `analysis/config.yaml`
-  - `scripts/run_pair_correlation.py`
-  - `results/run_index.csv`, `results/pair_corr_index/`
-  - `tests/test_pair_correlation.py` (pending)
-  - `scripts/phase_space_d_theta_scan.ipynb`
+  - `analysis/pair_correlation.py`, `analysis/config.yaml`, `analysis/pair_corr_figures.py`
+  - `scripts/run_pair_correlation.py` (`index|one-run|fig2b|grid`)
+  - `results/run_index.csv`, `results/pair_corr/`, `results/pair_corr/grid/`
+  - `tests/test_pair_correlation.py`
+  - `scripts/phase_space_d_theta_scan.ipynb` (section 5)
 
 ### `dissipation-crossover-by-magnitude`
 - **Status:** open

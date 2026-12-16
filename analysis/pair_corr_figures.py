@@ -218,6 +218,100 @@ def plot_c2_fig2b(
   return path
 
 
+def plot_grid_summaries(
+    summary: 'pd.DataFrame',
+    out_dir: Path,
+    *,
+    xi_overlays: Optional[list] = None,
+    R_overlays: Optional[list] = None,
+) -> dict:
+  """Phase-space heatmaps + optional ξ(τ)/R(τ) overlays. Returns path dict."""
+  import pandas as pd
+
+  plt = _setup_mpl()
+  out_dir = Path(out_dir)
+  out_dir.mkdir(parents=True, exist_ok=True)
+  paths = {}
+  ok = summary[summary['ok']].copy() if 'ok' in summary.columns else summary.copy()
+  if ok.empty:
+    return paths
+
+  def _heatmap(col: str, fname: str, title: str, log: bool = False):
+    if col not in ok.columns:
+      return
+    piv = ok.pivot_table(index='theta', columns='d', values=col, aggfunc='mean')
+    if piv.size == 0 or not np.any(np.isfinite(piv.to_numpy(dtype=float))):
+      return
+    fig, ax = plt.subplots(figsize=(6.5, 4.5))
+    Z = piv.to_numpy(dtype=float)
+    if log:
+      Zp = np.where(np.isfinite(Z) & (Z > 0), np.log10(Z), np.nan)
+      cbar_label = rf'$\log_{{10}}$({title})'
+    else:
+      Zp = Z
+      cbar_label = title
+    cmap = plt.cm.viridis.copy()
+    cmap.set_bad('0.85')
+    im = ax.imshow(np.ma.masked_invalid(Zp), aspect='auto', origin='lower', cmap=cmap)
+    ax.set_xticks(range(len(piv.columns)))
+    ax.set_xticklabels([f'{c:g}' for c in piv.columns], rotation=45, ha='right')
+    ax.set_yticks(range(len(piv.index)))
+    ax.set_yticklabels([f'{r:g}' for r in piv.index])
+    ax.set_xlabel(r'$d$')
+    ax.set_ylabel(r'$\theta$')
+    ax.set_title(title)
+    fig.colorbar(im, ax=ax, label=cbar_label)
+    fig.tight_layout()
+    path = out_dir / fname
+    fig.savefig(path, dpi=140)
+    plt.close(fig)
+    paths[col] = path
+
+  _heatmap('S', 'heatmap_S.png', r'$S$')
+  for col in [c for c in ok.columns if c.startswith('xi_tau_')]:
+    _heatmap(col, f'heatmap_{col}.png', col.replace('_', ' '), log=False)
+  for col in [c for c in ok.columns if c.startswith('tau_star_r')]:
+    _heatmap(col, f'heatmap_{col}.png', col.replace('_', ' '), log=True)
+
+  if xi_overlays:
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    for item in xi_overlays:
+      tau = np.asarray(item['tau'], dtype=float)
+      xi = np.asarray(item['xi'], dtype=float)
+      ax.plot(tau, xi, lw=1.0, alpha=0.85,
+              label=item.get('label', ''))
+    ax.set_xscale('log')
+    ax.set_xlabel(r'$\tau$ / $t_0$')
+    ax.set_ylabel(r'$\xi(\tau)$')
+    ax.set_title(r'$\xi(\tau)$ across grid')
+    if len(xi_overlays) <= 16:
+      ax.legend(fontsize=6, ncol=2)
+    fig.tight_layout()
+    paths['xi_overlay'] = out_dir / 'overlay_xi_tau.png'
+    fig.savefig(paths['xi_overlay'], dpi=140)
+    plt.close(fig)
+
+  if R_overlays:
+    fig, ax = plt.subplots(figsize=(7, 4.5))
+    for item in R_overlays:
+      tau = np.asarray(item['tau'], dtype=float)
+      R = np.asarray(item['R'], dtype=float)
+      ax.plot(tau, R, lw=1.0, alpha=0.85, label=item.get('label', ''))
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ax.set_xlabel(r'$\tau$ / $t_0$')
+    ax.set_ylabel(r'$R(\tau)$')
+    ax.set_title(r'$R(\tau)$ across grid')
+    if len(R_overlays) <= 16:
+      ax.legend(fontsize=6, ncol=2)
+    fig.tight_layout()
+    paths['R_overlay'] = out_dir / 'overlay_R_tau.png'
+    fig.savefig(paths['R_overlay'], dpi=140)
+    plt.close(fig)
+
+  return paths
+
+
 def audit_c2_helper(times, x, y, L, *, n_sample=400, seed=0) -> dict:
   """Confirm min-image tree vs pairwise and report midpoint convention."""
   from ofc.utils.statistics_utils import epicenter_correlation_integral

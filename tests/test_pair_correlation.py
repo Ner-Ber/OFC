@@ -13,7 +13,9 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 from analysis.pair_correlation import (
+    analyze_run,
     build_r_bins,
+    build_shared_bins,
     build_tau_bins,
     correlation_length_xi,
     estimate_g_rt,
@@ -23,6 +25,7 @@ from analysis.pair_correlation import (
     synthetic_cluster_catalog,
     synthetic_poisson_catalog,
 )
+import pandas as pd
 
 
 class TestNSites(unittest.TestCase):
@@ -155,6 +158,43 @@ class TestClusterNull(unittest.TestCase):
         float(np.nanmean(early)), float(np.nanmean(late)),
         msg=f'expected Omori-like decay: early={early} late={late}',
     )
+
+
+class TestSharedBins(unittest.TestCase):
+  def test_build_shared_bins_span(self):
+    df = pd.DataFrame([
+        {'L': 64, 'tau_min_ulp': 1.0, 'tau_max': 1e4},
+        {'L': 64, 'tau_min_ulp': 2.0, 'tau_max': 1e6},
+        {'L': 64, 'tau_min_ulp': 400.0, 'tau_max': 1.0},  # invalid, skipped
+    ])
+    b = build_shared_bins(df, config={
+        'r': {'exact_shell_n_max': 20, 'log_bins_per_decade': 4},
+        'tau': {'bins_per_decade': 4},
+    })
+    self.assertEqual(b['L'], 64)
+    self.assertAlmostEqual(b['tau_min'], 1.0)
+    self.assertAlmostEqual(b['tau_max'], 1e6)
+    self.assertGreater(len(b['tau_edges']), 2)
+
+  def test_analyze_run_masks_beyond_tau_max(self):
+    cat = synthetic_poisson_catalog(1500, 32, 1e5, seed=11)
+    cat.meta.update(dict(
+        theta=0.0, d=0.01, v=1.0, loading_rate=0.01, omega0=1.0, K=0.04,
+    ))
+    # Shared edges extend past this catalog's T/10
+    te = build_tau_bins(1.0, 1e6, bins_per_decade=3)
+    rb = build_r_bins(32, exact_shell_n_max=20, log_bins_per_decade=4)
+    ns = n_sites_for_bins(32, rb['r_edges'])
+    out = analyze_run(
+        cat, config={'jackknife': {'K': 4}, 'estimator': {'e_min': 5}},
+        i_start=0,
+        r_edges=rb['r_edges'], r_centers=rb['r_centers'], n_sites=ns,
+        tau_edges=te,
+    )
+    beyond = te[1:] > out['tau_max'] + 1e-15
+    self.assertTrue(np.any(beyond))
+    self.assertFalse(np.any(out['mask'][:, beyond]))
+    self.assertTrue(np.all(np.isnan(out['g'][:, beyond])))
 
 
 if __name__ == '__main__':
