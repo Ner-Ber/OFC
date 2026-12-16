@@ -541,6 +541,22 @@ def apply_init_stress(grid, params):
   raise ValueError(f"unknown init_stress {mode!r}")
 
 
+def _mean0_from_params_file(path):
+  """Return ``mean0`` from a params.json if present, else ``None``."""
+  params_path = Path(path)
+  if params_path.is_dir():
+    params_path = params_path / "params.json"
+  if not params_path.is_file():
+    return None
+  try:
+    saved = json.loads(params_path.read_text())
+  except (OSError, json.JSONDecodeError):
+    return None
+  if "mean0" not in saved:
+    return None
+  return float(saved["mean0"])
+
+
 def _make_grid(
     theta,
     params,
@@ -577,7 +593,8 @@ def _make_grid(
 
 def load_rate_lattice(params, cache, n_warmup=400, device="cpu"):
   """Thermal lattice from checkpoint, else a short warmup (small N only)."""
-  state_path = Path(cache) / "checkpoints" / "latest" / "state.joblib"
+  cache = Path(cache)
+  state_path = cache / "checkpoints" / "latest" / "state.joblib"
   grid = _make_grid(
       params["theta"], params, device=device, store_failed_ij=False,
   )
@@ -585,7 +602,10 @@ def load_rate_lattice(params, cache, n_warmup=400, device="cpu"):
   if state_path.is_file() and float(params["theta"]) > 0:
     state = joblib.load(state_path)
     if tuple(state["grid"].shape) == (int(params["n"]), int(params["n"])):
-      grid.load_resume_state(state)
+      # Restore tracker/mean0 from checkpoint; never reset after load.
+      grid.load_resume_state(
+          state, mean0_from_params=_mean0_from_params_file(cache),
+      )
       source = f"checkpoint {state_path}"
   if source is None:
     if int(params["n"]) > 128:
@@ -657,7 +677,11 @@ def _run_one(
       and latest_state.is_file()
   ):
     state = joblib.load(latest_state)
-    grid.load_resume_state(state)
+    # Restore tracker/mean0 from checkpoint; never call
+    # _reset_mean_stress_tracker after this (mean0 stays the original run's).
+    grid.load_resume_state(
+        state, mean0_from_params=_mean0_from_params_file(dest),
+    )
     events_done = int(progress.get("events_done", 0))
     # Older runs kept the whole catalog in catalog_partial.joblib.
     chunk_folder = _chunk_dir(dest, phase)

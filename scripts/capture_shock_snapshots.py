@@ -237,7 +237,10 @@ def capture_snapshots(
     ckpt = joblib.load(ckpt_path)
     ckpt_step = int(ckpt["step"])
     if ckpt_step <= main_i - 1:
-      g.load_resume_state(ckpt["state"])
+      g.load_resume_state(
+          ckpt["state"],
+          mean0_from_params=thermal_run._mean0_from_params_file(cache_dir),
+      )
       step = ckpt_step
       wall_prev = float(ckpt.get("wall_s", 0.0))
       print(

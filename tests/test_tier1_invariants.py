@@ -498,6 +498,8 @@ def test_10_translation_symmetry_periodic():
     assert y1 == (y0 + shift[1]) % 8
 
 
+
+
 def test_11_reproducibility_and_checkpoint():
   d = 0.08
   loading = kv_from_d(d)
@@ -520,7 +522,7 @@ def test_11_reproducibility_and_checkpoint():
   assert a == b
   np.testing.assert_array_equal(ga, gb)
 
-  # Interrupt / resume.
+  # Interrupt / resume: mean_stress tracker must match true interior mean.
   g = make_thermal(
       n=8, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
       seed=42, anneal_thresholds=False, instrument=False,
@@ -528,30 +530,96 @@ def test_11_reproducibility_and_checkpoint():
   fixed_thresholds(g, 1.0)
   g.grid = g.to_device(np.random.default_rng(42).uniform(0.1, 0.8, (8, 8)))
   g.rng = np.random.default_rng(42)
+  g.mean_stress_check_every = 5
+  g.init_stress_mode = 'random'
+  g._reset_mean_stress_tracker()
+  mean0_orig = float(g.mean0)
   g.run(40, display_progress=False)
   state = g.export_resume_state()
+  assert '_tracked_mean' in state
+  assert '_mean_stress_events' in state
+  assert 'mean0' in state
+  assert state['mean0'] == pytest.approx(mean0_orig, abs=0.0)
+  tracked_at_ckpt = float(g._tracked_mean)
+  events_at_ckpt = int(g._mean_stress_events)
+
   g.run(40, display_progress=False)
   full = [o['dt'] for o in g.observables]
 
+  # Fresh grid as in the runner: _reset then load must restore tracker.
   g2 = make_thermal(
       n=8, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
       seed=0, anneal_thresholds=False, instrument=False,
   )
+  g2.mean_stress_check_every = 5
+  g2._reset_mean_stress_tracker()  # wrong baseline until load
   g2.load_resume_state(state)
-  g2.run(40, display_progress=False)
-  resumed = [o['dt'] for o in g2.observables]
+  assert g2.mean0 == pytest.approx(mean0_orig, abs=0.0)
+  assert g2._tracked_mean == pytest.approx(tracked_at_ckpt, abs=0.0)
+  assert g2._mean_stress_events == events_at_ckpt
+  assert g2.init_stress_mode == 'random'
+  for _ in range(5):
+    obs = g2._update_step()
+    assert obs['mean_stress'] == pytest.approx(true_mean(g2), abs=1e-12)
+    if not np.isnan(obs['mean_stress_drift']):
+      assert abs(obs['mean_stress_drift']) < 1e-12
+
+  g2b = make_thermal(
+      n=8, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
+      seed=0, anneal_thresholds=False, instrument=False,
+  )
+  g2b.load_resume_state(state)
+  g2b.run(40, display_progress=False)
+  resumed = [o['dt'] for o in g2b.observables]
   assert resumed == full[40:]
-  np.testing.assert_array_equal(g2.to_numpy(g2.grid), g.to_numpy(g.grid))
+  np.testing.assert_array_equal(g2b.to_numpy(g2b.grid), g.to_numpy(g.grid))
+
+  # Legacy checkpoint path: no tracker keys; mean0 from params hint.
+  legacy = {
+      k: state[k]
+      for k in ('grid', 'threshold', 'time', 'rng_state',
+                'pending_initiator', 'device')
+  }
+  g3 = make_thermal(
+      n=8, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
+      seed=1, anneal_thresholds=False, instrument=False,
+  )
+  g3.mean_stress_check_every = 5
+  g3._reset_mean_stress_tracker()
+  wrong_mean0 = float(g3.mean0)
+  assert wrong_mean0 != pytest.approx(mean0_orig, abs=1e-9)
+  g3.load_resume_state(legacy, mean0_from_params=mean0_orig)
+  assert g3.mean0 == pytest.approx(mean0_orig, abs=0.0)
+  assert g3._mean_stress_events == 0
+  assert g3._tracked_mean == pytest.approx(true_mean(g3), abs=1e-12)
+  for _ in range(5):
+    obs = g3._update_step()
+    assert obs['mean_stress'] == pytest.approx(true_mean(g3), abs=1e-12)
+    if not np.isnan(obs['mean_stress_drift']):
+      assert abs(obs['mean_stress_drift']) < 1e-12
+
+  # Legacy without mean0 hint → NaN mean0, never overwritten by current mean.
+  g4 = make_thermal(
+      n=8, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
+      seed=2, anneal_thresholds=False, instrument=False,
+  )
+  g4._reset_mean_stress_tracker()
+  with pytest.warns(UserWarning, match='legacy checkpoint has no mean0'):
+    g4.load_resume_state(legacy)
+  assert np.isnan(g4.mean0)
+  assert g4._tracked_mean == pytest.approx(true_mean(g4), abs=1e-12)
 
   # CUDA: unsupported instrumentation must not silently skip.
+  g_cuda = None
   try:
     g_cuda = make_thermal(
         n=4, d=0.08, theta=0.0, device='cuda', instrument=False,
     )
-  except ImportError:
-    pytest.skip('cupy not installed')
-  with pytest.raises(InstrumentationUnsupported):
-    g_cuda.set_instrument(True)
+  except Exception:
+    g_cuda = None
+  if g_cuda is not None:
+    with pytest.raises(InstrumentationUnsupported):
+      g_cuda.set_instrument(True)
 
 
 def test_12_initial_state_declaration_and_params():

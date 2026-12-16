@@ -4,6 +4,7 @@ import abc
 import copy
 import json
 import os
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
@@ -698,10 +699,22 @@ class BaseGrid:
         'rng_state': copy.deepcopy(self.rng.bit_generator.state),
         'pending_initiator': pending,
         'device': self.device,
+        '_tracked_mean': float(self._tracked_mean),
+        '_mean_stress_events': int(self._mean_stress_events),
+        'mean0': float(self.mean0),
+        'init_stress_mode': getattr(self, 'init_stress_mode', None),
     }
 
-  def load_resume_state(self, state):
-    """Restore lattice, thresholds, clock, and NumPy RNG from a snapshot."""
+  def load_resume_state(self, state, *, mean0_from_params=None):
+    """Restore lattice, thresholds, clock, RNG, and mean-stress tracker.
+
+    Newer checkpoints store ``_tracked_mean``, ``_mean_stress_events``,
+    ``mean0``, and ``init_stress_mode``. Legacy checkpoints without those
+    keys recompute ``_tracked_mean`` from the restored grid, set
+    ``_mean_stress_events = 0``, and take ``mean0`` from ``mean0_from_params``
+    (typically ``params.json``) when provided — never overwriting ``mean0``
+    with the current interior mean.
+    """
     self.grid = self.to_device(np.array(state['grid'], copy=True))
     if state.get('threshold') is not None and hasattr(self, 'threshold'):
       self.threshold = self.to_device(np.array(state['threshold'], copy=True))
@@ -718,6 +731,36 @@ class BaseGrid:
       self._pending_initiator = pending
     self._alpha_field = None
     self._cuda_fast = None
+
+    if 'init_stress_mode' in state and state['init_stress_mode'] is not None:
+      self.init_stress_mode = state['init_stress_mode']
+
+    if '_tracked_mean' in state:
+      self._tracked_mean = float(state['_tracked_mean'])
+      self._mean_stress_events = int(state.get('_mean_stress_events', 0))
+      if 'mean0' in state:
+        self.mean0 = float(state['mean0'])
+        self.grid_definitions['mean0'] = self.mean0
+      elif mean0_from_params is not None:
+        self.mean0 = float(mean0_from_params)
+        self.grid_definitions['mean0'] = self.mean0
+    else:
+      # Legacy checkpoint: exact mean from restored grid; preserve original mean0.
+      exact = float(np.mean(self.to_numpy(self._inside(self.grid))))
+      self._tracked_mean = exact
+      self._mean_stress_events = 0
+      if mean0_from_params is not None:
+        self.mean0 = float(mean0_from_params)
+      elif 'mean0' in state:
+        self.mean0 = float(state['mean0'])
+      else:
+        self.mean0 = float('nan')
+        warnings.warn(
+            'load_resume_state: legacy checkpoint has no mean0; '
+            'leaving mean0=NaN (will not overwrite with current mean)',
+            stacklevel=2,
+        )
+      self.grid_definitions['mean0'] = self.mean0
 
   def save_cache_to_file(self, save_dir: str, comment: str = '') -> None:
     """Saves the cache to a file."""
