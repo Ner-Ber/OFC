@@ -184,8 +184,12 @@ def params_for_digest(params):
   Historical digests omitted ``init_stress`` because every run was zero-initialized.
   Keeping that omission for ``init_stress="zero"`` preserves old cache paths;
   ``"random"`` / ``"weiss"`` remain in the digest so they never collide with them.
+
+  Derived run metadata such as ``mean0`` is stored in params.json but excluded
+  from the digest / mismatch checks (it is not an input parameter).
   """
   out = normalize_params(params)
+  out.pop("mean0", None)
   if out["init_stress"] == "zero":
     out = {key: value for key, value in out.items() if key != "init_stress"}
   return out
@@ -566,6 +570,8 @@ def _make_grid(
       fast_cuda=fast_cuda,
   )
   apply_init_stress(grid, params)
+  grid.init_stress_mode = params['init_stress']
+  grid._reset_mean_stress_tracker()
   return grid
 
 
@@ -681,6 +687,16 @@ def _run_one(
         transient_steps=params["transient"],
         display_progress=display_progress,
     )
+
+  # Persist init mean / mode on params.json for reconstruction.
+  if events_done == 0 and not restored:
+    params_path = dest / "params.json"
+    saved = normalize_params(params)
+    saved["mean0"] = float(getattr(grid, "mean0", 0.0))
+    saved["init_stress"] = str(
+        getattr(grid, "init_stress_mode", saved.get("init_stress"))
+    )
+    _write_json_atomic(params_path, saved)
 
   started_events = events_done
   while events_done < target:

@@ -15,7 +15,7 @@ def reconstruct_mean_stress(
     *,
     L: Optional[int] = None,
     loading_rate: Optional[float] = None,
-    mean0: float = 0.0,
+    mean0: Optional[float] = None,
 ) -> np.ndarray:
   """Rebuild ⟨τ⟩ after each event from catalog columns + declared conventions.
 
@@ -24,21 +24,17 @@ def reconstruct_mean_stress(
   Catalog columns (DataFrame or mapping):
     - ``t`` cumulative time, or ``dt`` per-event waiting times
     - ``M0`` or ``released_stress`` — sum of released stress per event
-    - optional ``injection_sum`` — Σ declared injections this event
+    - ``injection_sum`` — required when conventions declare any injection
     - optional ``boundary_loss`` — stress leaving the lattice beyond
       ``d · Σ released`` (0 on a periodic fixed-α lattice)
+    - optional ``mean0`` column / attrs for the t=0 interior mean
 
   Budget (interior mean):
-    ⟨τ⟩_i = mean0 + (1/L²) Σ_{j≤i}
-      [ L² · loading_rate · dt_j − d · M0_j + inj_j − boundary_j ]
-
-  which is equivalent to
-    mean0 + loading_rate · t_i − (d/L²) cumsum(M0)
+    ⟨τ⟩_i = mean0 + loading_rate · t_i − (d/L²) cumsum(M0)
     + (1/L²) cumsum(inj − boundary).
 
-  ``conventions`` may be a ``ModelConventions`` instance or a mapping with
-  key ``dissipation_d``. ``loading_rate`` defaults to catalog meta / column
-  ``loading_rate`` when present.
+  ``mean0`` defaults to a stored catalog/params value when present, else 0.
+  Raises if conventions declare injections but ``injection_sum`` is missing.
   """
   if isinstance(catalog, pd.DataFrame):
     frame = catalog
@@ -67,6 +63,16 @@ def reconstruct_mean_stress(
     raise ValueError('conventions must declare dissipation_d')
   d = float(d)
 
+  injections = ()
+  if hasattr(conventions, 'injections'):
+    injections = conventions.injections or ()
+  elif isinstance(conventions, Mapping):
+    injections = conventions.get('injections') or ()
+  if injections and 'injection_sum' not in frame.columns:
+    raise ValueError(
+        'conventions declare injections but catalog has no injection_sum column'
+    )
+
   if 'M0' in frame.columns:
     m0 = frame['M0'].to_numpy(dtype=np.float64)
   elif 'released_stress' in frame.columns:
@@ -88,6 +94,15 @@ def reconstruct_mean_stress(
       raise ValueError('loading_rate must be provided')
   loading_rate = float(loading_rate)
 
+  if mean0 is None:
+    if 'mean0' in frame.columns:
+      mean0 = float(frame['mean0'].iloc[0])
+    elif hasattr(frame, 'attrs') and 'mean0' in getattr(frame, 'attrs', {}):
+      mean0 = float(frame.attrs['mean0'])
+    else:
+      mean0 = 0.0
+  mean0 = float(mean0)
+
   if 'injection_sum' in frame.columns:
     inj = frame['injection_sum'].to_numpy(dtype=np.float64)
   else:
@@ -99,7 +114,7 @@ def reconstruct_mean_stress(
     boundary = np.zeros_like(m0)
 
   return (
-      float(mean0)
+      mean0
       + loading_rate * t
       - (d / area) * np.cumsum(m0)
       + (1.0 / area) * np.cumsum(inj - boundary)

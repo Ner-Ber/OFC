@@ -368,7 +368,7 @@ def mean_stress_from_catalog(
     data['boundary_loss'] = np.asarray(boundary_loss, dtype=np.float64).ravel()
   return reconstruct_mean_stress(
       data,
-      {'dissipation_d': float(d)},
+      {'dissipation_d': float(d), 'injections': ()},
       L=int(L),
       loading_rate=weiss_K(d) * float(v),
       mean0=float(mean0),
