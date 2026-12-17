@@ -645,11 +645,16 @@ def run_or_load_n96_dissipation_sweep(
         flush=True,
     )
 
+  # Stamp physics version for traceability. This npz is a separate mini-cache
+  # (not results/thermal_ofc/<digest>/); digest/legacy resume rules live in
+  # scripts/run_thermal_ofc.py.
+  from ofc.grid import THERMAL_MODEL_VERSION  # noqa: PLC0415
   payload = {
       'n': np.array(n, dtype=int),
       'theta': np.array(theta, dtype=float),
       'warmup': np.array(warmup, dtype=int),
       'seed': np.array(seed, dtype=int),
+      'model_version': np.array(THERMAL_MODEL_VERSION),
       'classes': np.array(classes),
       'd': ds,
       'alpha': alphas,

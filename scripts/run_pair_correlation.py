@@ -60,8 +60,19 @@ def cmd_index(args: argparse.Namespace) -> int:
       out_csv=out_csv,
       plot_dir=plot_dir,
       make_plots=not args.no_plots,
+      include_legacy=bool(args.include_legacy),
   )
+  n_legacy_skipped = int(getattr(df, 'attrs', {}).get('n_legacy_skipped', 0) or 0)
   print(f'\nIndexed {len(df)} runs → {out_csv}')
+  if n_legacy_skipped:
+    print(f'skipped legacy model_version runs: {n_legacy_skipped} '
+          f'(pass --include-legacy to keep them)')
+  if 'model_version' in df.columns:
+    print('model_version counts:')
+    print(df['model_version'].value_counts(dropna=False).to_string())
+  if 'is_legacy' in df.columns and bool(df['is_legacy'].any()):
+    n_leg = int(df['is_legacy'].sum())
+    print(f'legacy runs in index: {n_leg}/{len(df)} (marked is_legacy)')
   print(f'plateau_ok: {int(df["plateau_ok"].sum())}/{len(df)}')
   n_no_ss = int((~df['plateau_ok']).sum())
   if n_no_ss:
@@ -272,6 +283,8 @@ def _process_one_grid_run(payload: dict) -> dict:
       'd': float(row['d']),
       'path': str(row['path']),
       'i_start': int(row['i_start']) if pd.notna(row['i_start']) else 0,
+      'model_version': str(row.get('model_version', '')),
+      'is_legacy': bool(row.get('is_legacy', False)),
       'ok': False,
       'error': '',
       'wall_s': np.nan,
@@ -358,6 +371,13 @@ def cmd_grid(args: argparse.Namespace) -> int:
   cfg = load_config(Path(args.config) if args.config else None)
   index_csv = Path(args.index_csv) if args.index_csv else ROOT / 'results' / 'run_index.csv'
   df = pd.read_csv(index_csv)
+  if 'is_legacy' in df.columns and not args.include_legacy:
+    n_before = len(df)
+    df = df.loc[~df['is_legacy'].astype(bool)].copy()
+    n_drop = n_before - len(df)
+    if n_drop:
+      print(f'excluding {n_drop} legacy runs from grid summaries '
+            f'(pass --include-legacy to keep them)')
   run_root = Path(args.run_root) if args.run_root else ROOT / 'results' / 'pair_corr'
   grid_dir = Path(args.grid_dir) if args.grid_dir else run_root / 'grid'
   grid_dir.mkdir(parents=True, exist_ok=True)
@@ -457,6 +477,12 @@ def build_parser() -> argparse.ArgumentParser:
   idx.add_argument('--out-csv', default=None)
   idx.add_argument('--plot-dir', default=None)
   idx.add_argument('--no-plots', action='store_true')
+  idx.add_argument(
+      '--include-legacy',
+      action='store_true',
+      default=False,
+      help='Keep legacy_tau_th catalogs in the index (marked is_legacy).',
+  )
   idx.set_defaults(func=cmd_index)
 
   one = sub.add_parser('one-run', help='Full analysis on one mid-grid run')
@@ -480,6 +506,12 @@ def build_parser() -> argparse.ArgumentParser:
   gr.add_argument('--n-jobs', type=int, default=4)
   gr.add_argument('--force', action='store_true', help='Recompute even if npz exists')
   gr.add_argument('--no-figs', action='store_true', help='Skip per-run figures')
+  gr.add_argument(
+      '--include-legacy',
+      action='store_true',
+      default=False,
+      help='Include is_legacy rows in grid summaries (default: exclude).',
+  )
   gr.set_defaults(func=cmd_grid)
 
   return p

@@ -1,10 +1,14 @@
 """Run Weiss thermal and athermal OFC catalogs and cache them on disk.
 
-The cache key is the full parameter set, including ``seed`` and ``init_stress``.
-A later run with the same parameters loads the cache and does not simulate
-again. Pass ``--force`` to replace an existing entry. A different seed or
-initial-stress mode is a different key (``init_stress=zero`` keeps the legacy
-digest so old catalogs remain addressable).
+The cache key is the full parameter set, including ``seed``, ``init_stress``,
+and ``model_version`` (physics digest). A later run with the same parameters
+loads the cache and does not simulate again. Pass ``--force`` to replace an
+existing entry. A different seed, initial-stress mode, or model version is a
+different key.
+
+Catalogs written before ``model_version`` existed are labelled
+``legacy_tau_th`` on read. The runner refuses to resume or extend those caches
+with current code (analysis may still load them read-only).
 
 Athermal catalogs (``theta = 0``) do not depend on the thermal temperature.
 They are stored once under the ``theta = 0`` parameter digest and reused by
@@ -45,13 +49,20 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
-from ofc.grid import ThermalOFCGrid
+from ofc.grid import (
+    LEGACY_MODEL_VERSION,
+    THERMAL_MODEL_VERSION,
+    ThermalOFCGrid,
+    model_version_for_thermal_conventions,
+)
 
 
 CACHE_ROOT = ROOT / "results" / "thermal_ofc"
 MODEL_ID = "weiss2026-method2"
 CHECKPOINT_EVERY_DEFAULT = 1000
 CHECKPOINT_KEEP = 2
+# Re-export for scripts/tests that import from the runner.
+MODEL_VERSION = THERMAL_MODEL_VERSION
 
 # Weiss, Marsan & Thiraux, JGR Solid Earth 2026, e2025JB032266.
 # Sections 2–3 and Appendix A. Seed is not given in the paper.
@@ -140,10 +151,13 @@ def build_params(
     v_plate,
     d,
     init_stress=None,
+    model_version=None,
 ):
   """Parameters that define one cached thermal catalog (plus shared athermal)."""
   if init_stress is None:
     init_stress = DEFAULTS["init_stress"]
+  if model_version is None:
+    model_version = THERMAL_MODEL_VERSION
   return {
       "model": MODEL_ID,
       "n": int(n),
@@ -158,10 +172,18 @@ def build_params(
       "v_plate": _num(v_plate),
       "d": _num(d),
       "init_stress": _validate_init_stress(init_stress),
+      "model_version": str(model_version),
       "periodic": True,
       "boundary_size": 0,
       "anneal_thresholds": True,
   }
+
+
+def is_legacy_model_version(model_version) -> bool:
+  """True for pre-``model_version`` caches (raise-to-τ_th physics era)."""
+  if model_version is None:
+    return True
+  return str(model_version) == LEGACY_MODEL_VERSION
 
 
 def normalize_params(params):
@@ -169,30 +191,77 @@ def normalize_params(params):
 
   Catalogs written before ``init_stress`` existed used a zeroed lattice; missing
   keys are therefore labelled ``"zero"`` (not the new ``"random"`` default).
+
+  Catalogs written before ``model_version`` existed are labelled
+  ``LEGACY_MODEL_VERSION`` for reading/indexing only. New runs always write
+  ``THERMAL_MODEL_VERSION``.
   """
   out = dict(params)
   if "init_stress" not in out:
     out["init_stress"] = "zero"
   else:
     out["init_stress"] = _validate_init_stress(out["init_stress"])
+  if "model_version" not in out or out["model_version"] in (None, ""):
+    out["model_version"] = LEGACY_MODEL_VERSION
+  else:
+    out["model_version"] = str(out["model_version"])
   return out
 
 
 def params_for_digest(params):
   """Parameter dict used for the cache digest.
 
-  Historical digests omitted ``init_stress`` because every run was zero-initialized.
-  Keeping that omission for ``init_stress="zero"`` preserves old cache paths;
-  ``"random"`` / ``"weiss"`` remain in the digest so they never collide with them.
+  ``model_version`` is always included (including for ``init_stress="zero"``) so
+  a fixed-physics zero run never maps onto a pre-version legacy digest.
+
+  Historical digests omitted ``init_stress`` because every run was
+  zero-initialized. Keeping that omission for ``init_stress="zero"`` avoids
+  colliding random/weiss keys with the zero family; ``model_version`` already
+  separates current zero runs from legacy paths.
 
   Derived run metadata such as ``mean0`` is stored in params.json but excluded
   from the digest / mismatch checks (it is not an input parameter).
   """
   out = normalize_params(params)
   out.pop("mean0", None)
+  # model_version stays for every init mode (including zero / legacy).
   if out["init_stress"] == "zero":
     out = {key: value for key, value in out.items() if key != "init_stress"}
   return out
+
+
+def refuse_legacy_cache_write(dest, *, action="resume"):
+  """Raise if ``dest`` holds a legacy (or mismatched) physics catalog.
+
+  Reading legacy catalogs for analysis is fine; resume / extend / overwrite
+  without ``--force`` is not.
+  """
+  dest = Path(dest)
+  params_path = dest / "params.json"
+  if not params_path.is_file():
+    return
+  try:
+    raw = json.loads(params_path.read_text())
+  except (OSError, json.JSONDecodeError):
+    return
+  saved = normalize_params(raw)
+  version = saved["model_version"]
+  digest = dest.name
+  if is_legacy_model_version(version) or (
+      "model_version" not in raw or raw.get("model_version") in (None, "")
+  ):
+    raise RuntimeError(
+        f"Refuse to {action} legacy cache digest={digest} "
+        f"(model_version={version!r}); current code uses "
+        f"{THERMAL_MODEL_VERSION!r}. Analyze the catalog read-only, or "
+        f"re-run with --force to write a new digest under the current model."
+    )
+  if version != THERMAL_MODEL_VERSION:
+    raise RuntimeError(
+        f"Refuse to {action} cache digest={digest}: "
+        f"model_version mismatch saved={version!r} "
+        f"current={THERMAL_MODEL_VERSION!r}."
+    )
 
 
 def athermal_params(params):
@@ -356,6 +425,8 @@ def _ensure_run_dir(params, force=False):
   dest.mkdir(parents=True, exist_ok=True)
   params_path = dest / "params.json"
   if params_path.is_file():
+    if not force:
+      refuse_legacy_cache_write(dest, action="resume/extend")
     saved = json.loads(params_path.read_text())
     if canonical_json(saved) != canonical_json(params):
       raise RuntimeError(f"Cache parameter mismatch in {dest}")
@@ -640,6 +711,8 @@ def _run_one(
 
   ``stop_after`` stops after that many *new* events in this call (tests).
   """
+  if resume:
+    refuse_legacy_cache_write(dest, action="resume")
   phase_path = dest / f"{phase}.joblib"
   target = int(params["n_events"])
   progress = _read_progress(dest) if resume else None
@@ -900,8 +973,12 @@ def run_and_cache(
   """Return cached catalogs, simulating only when this parameter set is new."""
   path = cache_dir(params)
   if cache_exists(params) and not force:
+    # Finished current-physics cache: read-only hit (legacy digests never match
+    # current params_for_digest, so they cannot cache-hit here).
     print(f"cache hit {path}", flush=True)
     return load_catalogs(params)
+  if resume and not force and partial_exists(params):
+    refuse_legacy_cache_write(path, action="resume")
   is_athermal = _num(params["theta"]) == 0.0
   lock_ctx = _athermal_lock(params) if is_athermal else contextlib.nullcontext()
   with lock_ctx:
@@ -1119,7 +1196,8 @@ def main(argv=None):
       f"n={params['n']} d={params['d']:.6g} alpha={alpha:.6f} k={k_val:.6g} "
       f"loading_rate={loading:.6g} theta={params['theta']:.6g} Te={t_e:.3e} "
       f"omega0={params['omega0']:.6g} delta_th={params['delta_th']} "
-      f"init_stress={params['init_stress']} seed={params['seed']} "
+      f"init_stress={params['init_stress']} "
+      f"model_version={params['model_version']} seed={params['seed']} "
       f"device={args.device} "
       f"fast_cuda={use_fast_cuda} store_failed_ij={args.store_failed_ij} "
       f"checkpoint_every={args.checkpoint_every}",

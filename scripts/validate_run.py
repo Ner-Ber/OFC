@@ -304,9 +304,13 @@ def validate_one(digest_dir: Path, pair_dir: Path | None = None) -> dict:
     plateau = detect_mean_stress_plateau(ms, t)
   i_start = int(plateau.get('i_start', 0))
 
+  model_version = params.get('model_version')
+  is_legacy = thermal_run.is_legacy_model_version(model_version)
   report = {
       'digest': Path(digest_dir).name,
       'params': params,
+      'model_version': model_version,
+      'is_legacy': bool(is_legacy),
       'n_events': int(len(frame)),
       'checks': {
           'run_length': check_run_length(frame, params, plateau),
@@ -349,10 +353,12 @@ def validate_one(digest_dir: Path, pair_dir: Path | None = None) -> dict:
 def _write_report(report: dict, out_dir: Path) -> None:
   out_dir.mkdir(parents=True, exist_ok=True)
   (out_dir / 'report.json').write_text(json.dumps(report, indent=2, default=str))
+  legacy_note = ' (legacy)' if report.get('is_legacy') else ''
   lines = [
       f"# Validation report: `{report['digest']}`",
       '',
       f"Events: {report['n_events']}",
+      f"model_version: `{report.get('model_version')}`{legacy_note}",
       '',
       '| Check | Status |',
       '|---|---|',

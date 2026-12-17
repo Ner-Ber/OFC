@@ -296,6 +296,7 @@ def load_catalog(
   td_abs = catalog_time_diagnostics(t_abs)
   td_used = catalog_time_diagnostics(t)
   init_stress = params.get('init_stress', 'zero')
+  model_version = params.get('model_version', 'legacy_tau_th')
   meta = {
       'path': str(digest_dir),
       'phase': phase,
@@ -309,6 +310,8 @@ def load_catalog(
       'K': weiss_K(d),
       'loading_rate': loading_rate(d, v),
       'init_stress': init_stress,
+      'model_version': model_version,
+      'is_legacy': model_version in (None, '', 'legacy_tau_th'),
       'n_events_raw': int(len(frame)),
       't_phys_start': float(t_phys[0]) if len(t_phys) else float('nan'),
       't_phys_end': float(t_phys[-1]) if len(t_phys) else float('nan'),
@@ -551,12 +554,17 @@ def index_runs(
     out_csv: Optional[Path] = None,
     plot_dir: Optional[Path] = None,
     make_plots: bool = True,
+    include_legacy: bool = False,
 ) -> pd.DataFrame:
   """Scan a dissipation-sweep manifest (or catalog root) into ``run_index.csv``.
 
   Default root is the N=512 phase-space sweep manifest. Columns include
   run_id, path, model, theta, d, v, L, seed, N_events, i_start, t_start, T,
-  lambda, max_m, ulp, n_ties, expected_pairs, est_runtime_s, plateau_ok, ...
+  lambda, max_m, ulp, n_ties, expected_pairs, est_runtime_s, plateau_ok,
+  model_version, is_legacy, ...
+
+  Legacy catalogs (no / ``legacy_tau_th`` ``model_version``) are excluded by
+  default; pass ``include_legacy=True`` to keep them (flagged in the index).
   """
   cfg = dict(config) if config is not None else load_config()
   plat_cfg = cfg.get('plateau', {})
@@ -589,12 +597,29 @@ def index_runs(
     plot_dir.mkdir(parents=True, exist_ok=True)
 
   rows = []
+  n_legacy_skipped = 0
   for job in jobs:
     run_id = _run_id_from_job(job)
     params = dict(job['params'])
+    # Prefer on-disk params.json (authoritative for model_version).
+    cache = Path(job['cache_dir'])
+    params_path = cache / 'params.json'
+    if params_path.is_file():
+      try:
+        disk_params = json.loads(params_path.read_text())
+        params = {**params, **disk_params}
+      except (OSError, json.JSONDecodeError):
+        pass
+    model_version = params.get('model_version', 'legacy_tau_th')
+    if model_version in (None, ''):
+      model_version = 'legacy_tau_th'
+    is_legacy = str(model_version) == 'legacy_tau_th'
+    if is_legacy and not include_legacy:
+      n_legacy_skipped += 1
+      continue
+
     theta = float(job.get('theta', params['theta']))
     d = float(job.get('d', params['d']))
-    cache = Path(job['cache_dir'])
     # θ=0: catalog is athermal
     phase = 'athermal' if (theta == 0.0 or job.get('is_athermal')) else 'thermal'
     if phase == 'athermal' and not (cache / 'athermal.joblib').is_file():
@@ -668,6 +693,8 @@ def index_runs(
         'seed': cat.meta['seed'],
         # Old params.json omit the key; those runs used a zeroed lattice.
         'init_stress': params.get('init_stress', 'zero'),
+        'model_version': str(model_version),
+        'is_legacy': bool(is_legacy),
         'N_events_raw': cat.n_events,
         'N_events': N,
         'i_start': i0,
@@ -705,7 +732,14 @@ def index_runs(
         'git_commit': git_commit_hash(),
     })
 
+  if not rows and n_legacy_skipped:
+    raise RuntimeError(
+        f'all {n_legacy_skipped} done jobs are legacy model_version; '
+        're-run with include_legacy=True to index them, or produce new '
+        'catalogs under the current model_version.'
+    )
   df = pd.DataFrame(rows)
+  df.attrs['n_legacy_skipped'] = int(n_legacy_skipped)
   out_csv.parent.mkdir(parents=True, exist_ok=True)
   df.to_csv(out_csv, index=False)
   return df

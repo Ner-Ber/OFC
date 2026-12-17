@@ -203,7 +203,10 @@ def capture_snapshots(
     keep_checkpoint=False,
 ):
   cache_dir = Path(cache_dir)
-  params = json.loads((cache_dir / "params.json").read_text())
+  raw_params = json.loads((cache_dir / "params.json").read_text())
+  params = thermal_run.normalize_params(raw_params)
+  # Replaying with current physics on a legacy (raise-to-τ_th) catalog is unsafe.
+  thermal_run.refuse_legacy_cache_write(cache_dir, action="replay")
   n = int(params["n"])
   seed = int(params["seed"])
   main_i = int(main_i)
@@ -228,6 +231,11 @@ def capture_snapshots(
         flush=True,
     )
 
+  print(
+      f"model_version={params.get('model_version')} "
+      f"(legacy={thermal_run.is_legacy_model_version(params.get('model_version'))})",
+      flush=True,
+  )
   g = thermal_run._make_grid(
       params["theta"], params, device=device, store_failed_ij=False
   )

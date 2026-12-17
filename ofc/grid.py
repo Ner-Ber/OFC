@@ -1281,6 +1281,61 @@ class NNCoulombFrictionCountTime(NNCoulombFrictionGrid):
     return dt
 
 
+# Cache digest physics version for ThermalOFCGrid.
+# Bump THERMAL_MODEL_VERSION whenever ModelConventions that affect catalogs
+# change (release rule, injections, initiator gap, post-failure stress, …).
+# Catalogs written before this field existed are labelled LEGACY_MODEL_VERSION
+# on read; the runner refuses to resume/extend them with current code.
+THERMAL_MODEL_VERSION = 'thermal_release=tau_i'
+LEGACY_MODEL_VERSION = 'legacy_tau_th'
+
+
+def thermal_model_version_fingerprint(conventions: ModelConventions) -> dict:
+  """Physics features that ``THERMAL_MODEL_VERSION`` must stay in sync with."""
+  return {
+      'injections': tuple(
+          (inj.reason, inj.description) for inj in conventions.injections
+      ),
+      'initiator_gap_definition': conventions.initiator_gap_definition,
+      'post_failure_stress': float(conventions.post_failure_stress),
+      'release_amount': conventions.as_dict().get('release_amount'),
+      'trigger_thermal': conventions.trigger(CAUSE_THERMAL),
+  }
+
+
+# Fingerprint implied by THERMAL_MODEL_VERSION. Update this together with the
+# version string when conventions change; tests assert agreement with a live grid.
+THERMAL_MODEL_VERSION_FINGERPRINT = {
+    'injections': (),
+    'initiator_gap_definition': 'before_loading',
+    'post_failure_stress': 0.0,
+    'release_amount': (
+        'stress_at_release (full τ_i; reset to post_failure_stress)'
+    ),
+    'trigger_thermal': 'selection',
+}
+
+
+def model_version_for_thermal_conventions(conventions: ModelConventions) -> str:
+  """Map declared ThermalOFCGrid conventions to a ``model_version`` string.
+
+  Returns ``THERMAL_MODEL_VERSION`` when the live fingerprint matches the
+  declared fingerprint for that version; otherwise raises so a convention
+  change cannot silently keep the old digest key.
+  """
+  got = thermal_model_version_fingerprint(conventions)
+  if got == THERMAL_MODEL_VERSION_FINGERPRINT:
+    return THERMAL_MODEL_VERSION
+  raise ValueError(
+      'ThermalOFCGrid conventions no longer match '
+      f'THERMAL_MODEL_VERSION={THERMAL_MODEL_VERSION!r}. '
+      'Bump THERMAL_MODEL_VERSION and update '
+      'THERMAL_MODEL_VERSION_FINGERPRINT. '
+      f'fingerprint_got={got!r} fingerprint_expected='
+      f'{THERMAL_MODEL_VERSION_FINGERPRINT!r}'
+  )
+
+
 class ThermalOFCGrid(NNCoulombFrictionCountTime):
   """Weiss-style thermally activated OFC (kMC Method 2).
 
