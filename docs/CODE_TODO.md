@@ -17,6 +17,27 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 
 ## Open
 
+### `model-versioned-caches-and-tload-runs`
+- **Status:** in_progress
+- **Added:** 2026-12-17
+- **Updated:** 2026-12-17
+- **Goal:** Keep thermal OFC caches physics-versioned after the τᵢ release fix, size runs by \(T/t_{\mathrm{load}}\) (not only event count), and use pilot calibrations to set the next dissipation-sweep budget.
+- **Context:** Commit `61a95dd` changed thermal release to τᵢ; digests previously omitted that physics, so `init_stress=zero` (and resume) could reuse pre-fix catalogs. Landed: `model_version=thermal_release=tau_i` in the digest (`ofc/grid.py` + `scripts/run_thermal_ofc.py`), legacy=`legacy_tau_th` read-only, resume/extend refused; `--t-target-tload` / event / wall caps as run metadata (not digested); `validate_run` plateau/cap checks; sweep driver cost table. Commits `0c72b34`, `b4c0166`, `a8f8e2d`, `da52b51`. **Pilots 2026-12-17** (random init, current model, L=512, θ=6.9×10⁻⁴, target 3·t_load):
+  - **Easy** \(d=0.08\): digest `a73427d3d39efa77`, ~1.47M events, \(T/t_{\mathrm{load}}\approx 2.94\) in ~32 min GPU, plateau at \(t_{\mathrm{start}}/t_{\mathrm{load}}\approx 0.49\); `validate_run` WARN (short vs 2·t_load heuristic) otherwise PASS. Feasible for full sweep.
+  - **Low-d** \(d=4\times10^{-5}\): digest `ed2eb10605909125`, 3.49M events in ~37 min only reached \(T/t_{\mathrm{load}}\approx 0.122\); plateau at ~0.096 (~0.79·T_run → FAIL). Recent-rate extrapolate ≈3.8×10⁸ events / ~67 h GPU to 3·t_load — **not feasible** for the low-d grid corner at L=512. Plots/summary: `results/pilots_tload/`.
+  - **Sweep recommendation:** default `--t-target-tload 3` with event cap ~2–5×10⁶ for \(d\gtrsim 0.02\); for \(d\sim 4\times10^{-5}\) either drop, label **transient-only** (accept \(T/t_{\mathrm{load}}\lesssim 0.2\)), or run a reduced target (~0.15–0.5) knowing SS window is thin. No production sweep rerun in this task.
+- **Acceptance:**
+  - New catalogs carry `model_version`; legacy caches readable but not resumable.
+  - Runner stops on time/event/wall with recorded `stop_reason`; extend keeps digest.
+  - Pilot notes + sweep cap/target recommendation recorded here; user confirms before closing.
+  - Do not mark done until user approves close.
+- **Key paths:**
+  - `ofc/grid.py` (`THERMAL_MODEL_VERSION`, fingerprint)
+  - `scripts/run_thermal_ofc.py`, `scripts/run_thermal_dissipation_sweep.py`, `scripts/validate_run.py`
+  - `analysis/pair_correlation.py` / `scripts/run_pair_correlation.py` (`--include-legacy`)
+  - `tests/test_model_version_digest.py`, `tests/test_time_target_run_length.py`
+  - `results/pilots_tload/`, `results/thermal_ofc/{a73427d3d39efa77,ed2eb10605909125}/`
+
 ### `ofc-invariant-test-suite`
 - **Status:** in_progress
 - **Added:** 2026-12-16
@@ -71,9 +92,9 @@ Maintenance rules: `.cursor/rules/code-todo.mdc`
 ### `thermal-dissipation-temperature-scan`
 - **Status:** in_progress
 - **Added:** 2026-11-27 15:24
-- **Updated:** 2026-12-15 11:44
+- **Updated:** 2026-12-17
 - **Goal:** Test multiple temperatures \(\theta\) on more dissipative OFC lattices (higher dissipation \(d\), i.e. lower sharing parameter \(\alpha = (1 - d)/4\), or higher Helmstetter \(k = 4d/(1-d)\)) and compare aftershock location (interior vs. exterior rim vs. bulk), Omori decay, and productivity against the near-conservative Weiss et al. baseline (\(d = 4\times 10^{-5}\), \(\alpha = 0.24999\)).
-- **Context:** In the near-conservative regime (\(d = 4\times 10^{-5}, \alpha = 0.24999\)), multi-slip back-loading refills \(P(0^+)\) across the entire rupture interior (`deep_in`), so thermal exhaustion of `bulk_out` makes ~94% of first aftershocks nucleate inside `deep_in` rather than on `rim_out`. A quick \(N=96\) dissipation sweep at \(\theta = 2.76\times 10^{-5}\) indicates that once dissipation rises enough to suppress multi-slip and keep \(3\alpha \bar{\tau}_{\mathrm{slip}} < \tau_{\mathrm{th}}\) (around \(d \gtrsim 0.02\text{–}0.08\), \(\alpha \lesssim 0.245\text{–}0.23\)), interior back-loading shuts off (`P(init in)` drops toward 0%) and triggered events shift onto `rim_out`. Note on naming: the request wrote "(higher alpha)" for "more dissipative"; in `ofc/grid.py` (`NNCoulombFrictionGrid` / `ThermalOFCGrid`), higher dissipation \(d\) corresponds to **lower** \(\alpha = (1-d)/4\) (and higher \(K = 4d/(1-d)\)). Also keep in mind that larger \(d\) increases \(|\dot x| = Kv\) and shrinks the Gutenberg–Richter upper cutoff \(M_0^*\), so \(\theta\) values should be chosen both at fixed \(\theta\) and at matched Weiss parameter \(T_e = \omega_0 \theta / |\dot x|\). **Sample scan finished 2026-12-14** (30/30 catalogs). **Phase-space notebook 2026-12-15:** `scripts/phase_space_d_theta_scan.ipynb` replays existing analyses (location classes, slips/site, Omori/`lag_excess`, escape \(t_{\mathrm{esc}}\)) across the grid; outputs under `results/thermal_ofc/phase_space_d_theta_n512/`. Matched \(T_e\) still deferred; gap-profile enrichment not yet in the notebook.
+- **Context:** In the near-conservative regime (\(d = 4\times 10^{-5}, \alpha = 0.24999\)), multi-slip back-loading refills \(P(0^+)\) across the entire rupture interior (`deep_in`), so thermal exhaustion of `bulk_out` makes ~94% of first aftershocks nucleate inside `deep_in` rather than on `rim_out`. A quick \(N=96\) dissipation sweep at \(\theta = 2.76\times 10^{-5}\) indicates that once dissipation rises enough to suppress multi-slip and keep \(3\alpha \bar{\tau}_{\mathrm{slip}} < \tau_{\mathrm{th}}\) (around \(d \gtrsim 0.02\text{–}0.08\), \(\alpha \lesssim 0.245\text{–}0.23\)), interior back-loading shuts off (`P(init in)` drops toward 0%) and triggered events shift onto `rim_out`. Note on naming: the request wrote "(higher alpha)" for "more dissipative"; in `ofc/grid.py` (`NNCoulombFrictionGrid` / `ThermalOFCGrid`), higher dissipation \(d\) corresponds to **lower** \(\alpha = (1-d)/4\) (and higher \(K = 4d/(1-d)\)). Also keep in mind that larger \(d\) increases \(|\dot x| = Kv\) and shrinks the Gutenberg–Richter upper cutoff \(M_0^*\), so \(\theta\) values should be chosen both at fixed \(\theta\) and at matched Weiss parameter \(T_e = \omega_0 \theta / |\dot x|\). **Sample scan finished 2026-12-14** (30/30 catalogs; **legacy** `model_version` — do not resume with current code). **Phase-space notebook 2026-12-15:** `scripts/phase_space_d_theta_scan.ipynb` … Matched \(T_e\) still deferred. **2026-12-17:** next production sweep must use current `model_version` + `--t-target-tload`; see `model-versioned-caches-and-tload-runs` for pilot budgets (low-\(d\) corner not feasible at 3·t_load on L=512).
 - **Acceptance:**
   - Run and cache thermal + athermal (\(\theta = 0\)) catalogs for at least 2–3 higher dissipation values (e.g. \(d \in \{0.02, 0.08, 0.15\}\) \(\leftrightarrow \alpha \in \{0.245, 0.23, 0.2125\}\)) across a grid of temperatures \(\theta\) (covering both fixed \(\theta\) and matched \(T_e = \omega_0 \theta / |\dot x|\)).
   - Quantify post-mainshock gap profiles and next-event / aftershock fractions (plus area-normalized enrichment) in `deep_in`, `rim_in`, `rim_out`, and `bulk_out` as a function of \((d, \theta)\).
