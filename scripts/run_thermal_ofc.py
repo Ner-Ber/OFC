@@ -1089,31 +1089,57 @@ def _run_one(
       remaining_events = min(
           remaining_events, stop_after - (events_done - started_events)
       )
-    chunk = min(int(checkpoint_every), remaining_events)
-    # Near a time target, take single-event steps so we do not overshoot by a
-    # full checkpoint window (important at high event rates).
-    if t_target is not None and t_load < np.inf and chunk > 1:
-      if t_sim >= 0.85 * float(t_target) * t_load:
-        chunk = 1
-    if chunk <= 0:
+    # Near a time target, shrink the *simulation* step so we do not overshoot
+    # by a full checkpoint window, but still batch disk checkpoints.
+    sim_chunk = min(int(checkpoint_every), remaining_events)
+    if t_target is not None and t_load < np.inf and sim_chunk > 1:
+      if t_sim >= 0.9 * float(t_target) * t_load:
+        sim_chunk = min(sim_chunk, 50)
+      if t_sim >= 0.98 * float(t_target) * t_load:
+        sim_chunk = min(sim_chunk, 5)
+    if sim_chunk <= 0:
       stop_reason = evaluate_stop(events_done, t_sim, wall, params) or "event_cap"
       break
-    grid.observables = []
-    t0 = time.perf_counter()
-    grid.run(chunk, transient_steps=0, display_progress=display_progress)
-    wall += time.perf_counter() - t0
+    # Accumulate up to checkpoint_every events before writing a checkpoint.
+    ckpt_budget = min(int(checkpoint_every), remaining_events)
     chunk_start = events_done
-    events_done += chunk
-    write_catalog_chunk(
-        dest,
-        phase,
-        chunk_start,
-        events_done,
-        grid.observables,
-        store_failed_ij=store_failed_ij,
-    )
-    # Drop chunk rows immediately; only the lattice stays resident.
-    grid.observables = []
+    chunk_rows = []
+    while ckpt_budget > 0:
+      t_sim = float(getattr(grid, "time", 0.0))
+      stop_reason = evaluate_stop(events_done, t_sim, wall, params)
+      if stop_reason is not None:
+        break
+      step = min(sim_chunk, ckpt_budget)
+      if t_target is not None and t_load < np.inf:
+        if t_sim >= 0.98 * float(t_target) * t_load:
+          step = min(step, 5)
+      if step <= 0:
+        break
+      grid.observables = []
+      t0 = time.perf_counter()
+      grid.run(step, transient_steps=0, display_progress=display_progress)
+      wall += time.perf_counter() - t0
+      chunk_rows.extend(grid.observables)
+      grid.observables = []
+      events_done += step
+      ckpt_budget -= step
+      # Recompute near-target step size after each sub-chunk.
+      t_sim = float(getattr(grid, "time", 0.0))
+      sim_chunk = min(int(checkpoint_every), max(ckpt_budget, 1))
+      if t_target is not None and t_load < np.inf:
+        if t_sim >= 0.9 * float(t_target) * t_load:
+          sim_chunk = min(sim_chunk, 50)
+        if t_sim >= 0.98 * float(t_target) * t_load:
+          sim_chunk = min(sim_chunk, 5)
+    if chunk_rows:
+      write_catalog_chunk(
+          dest,
+          phase,
+          chunk_start,
+          events_done,
+          chunk_rows,
+          store_failed_ij=store_failed_ij,
+      )
     t_sim = float(getattr(grid, "time", 0.0))
     t_over = (t_sim / t_load) if t_load < np.inf else None
     phases_meta[phase] = {
@@ -1139,6 +1165,8 @@ def _run_one(
         f"({wall:.1f}s, {rate:.0f} ev/s)",
         flush=True,
     )
+    if stop_reason is not None:
+      break
 
   catalog_rows = load_catalog_chunks(dest, phase)
   t_sim = float(getattr(grid, "time", 0.0))
