@@ -356,7 +356,12 @@ def test_07_catalog_bookkeeping(theta, d):
 
 
 def test_08_determinism_same_seed():
-  """Same seed → identical catalog (determinism, not wave-order)."""
+  """Same seed → identical catalog (determinism, not wave-order).
+
+  Athermal with annealing off: with threshold renewal, the order in which
+  random numbers are consumed legitimately changes outcomes, so this check
+  would not be a pure determinism test under annealed disorder.
+  """
   def once(seed):
     g = make_thermal(
         n=8, d=0.08, theta=0.0, loading_rate=kv_from_d(0.08),
@@ -375,7 +380,12 @@ def test_08_determinism_same_seed():
 
 
 def test_08_wave_order_independence_synchronous():
-  """Declared synchronous: permuting sites within a wave leaves state unchanged."""
+  """Declared synchronous: permuting sites within a wave leaves state unchanged.
+
+  Athermal with annealing off so RNG draw order cannot change the lattice:
+  with threshold renewal, permuting within-wave site order would reshuffle
+  which thresholds are redrawn when, legitimately changing outcomes.
+  """
   assert make_thermal(n=4, d=0.08, theta=0.0).conventions.wave_update == (
       'synchronous'
   )
