@@ -715,23 +715,27 @@ def test_mean_stress_recorded_matches_grid_and_reconstruct():
 
 @pytest.mark.slow
 def test_tier1_long_run_invariants():
-  """≥10⁴ events, L=16, d=0.02, thermal: apply 01/04/05/07 on every event."""
+  """Long thermal run with frequent multi-slip; 01/04/05/07 + 0i every event.
+
+  Parameters (L=24, d=0.005, delta_th=0.5, annealed thresholds) produce
+  many multi-slip and multi-wave events while staying under ~60 s.
+  """
   from collections import Counter
 
-  d = 0.02
+  d = 0.005
   loading = kv_from_d(d)
-  n_events = 10_000
+  n_events = 5_000
   g = make_thermal(
-      n=16, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
-      seed=0, anneal_thresholds=False, instrument=True,
+      n=24, d=d, theta=1e-3, omega0=1e3, loading_rate=loading,
+      seed=0, anneal_thresholds=True, delta_th=0.5, instrument=True,
   )
-  fixed_thresholds(g, 1.0)
-  g.grid = g.to_device(np.random.default_rng(0).uniform(0.1, 0.75, (16, 16)))
+  g.grid = g.to_device(np.random.default_rng(0).uniform(0.1, 0.85, (24, 24)))
   g._reset_mean_stress_tracker()
   n_sites = n_interior(g)
   conv = g.conventions
   max_av = 0
   multi_slip = 0
+  waves3 = 0
   for _ in range(n_events):
     obs = g._update_step()
     ev = g.event_log[-1]
@@ -740,16 +744,35 @@ def test_tier1_long_run_invariants():
     assert abs(resid) <= 1e-9 * max(1.0, abs(ev.sum_tau_before_load))
     # 05 stable after event
     assert not bool(g._active_mask().any())
-    # 04 labels + release rule
+    # 04 labels + release rule + 0i label rules
     initiators = [
         r for r in ev.releases if r.cause in (CAUSE_THERMAL, CAUSE_ATHERMAL)
     ]
     assert len(initiators) == 1
+    init = initiators[0]
+    non_cascade = [r for r in ev.releases if r.cause != CAUSE_CASCADE]
+    assert len(non_cascade) == 1
+    assert non_cascade[0].wave_index == 1
+    assert init.site == (obs['initiator_x'], obs['initiator_y'])
+    wave1 = [r for r in ev.releases if r.wave_index == 1]
+    assert sum(1 for r in wave1 if r.cause != CAUSE_CASCADE) == 1
+    post_load_gap = (
+        float(init.threshold_at_release) - float(init.stress_at_release)
+    )
+    if init.cause == CAUSE_THERMAL:
+      assert post_load_gap > 0
+      assert obs['initiator_type'] == 'thermal'
+    else:
+      assert post_load_gap <= 1e-12
+      assert obs['initiator_type'] == 'athermal'
     for r in ev.releases:
       expect = conv.release_amount(
           r.stress_at_release, r.threshold_at_release, r.cause
       )
       assert r.amount_released == pytest.approx(expect, abs=1e-10)
+      assert r.post_failure_stress == pytest.approx(
+          conv.post_failure_stress, abs=1e-10
+      )
     # 07 bookkeeping
     m0 = sum(r.amount_released for r in ev.releases)
     assert obs['released_stress'] == pytest.approx(m0, abs=1e-10)
@@ -758,11 +781,18 @@ def test_tier1_long_run_invariants():
       by_wave.setdefault(r.wave_index, []).append(r.site)
     for sites in by_wave.values():
       assert len(sites) == len(set(sites))
+    if g.anneal_thresholds:
+      assert len(ev.threshold_redraws) == len(ev.releases)
     max_av = max(max_av, obs['avalanche_size'])
+    if obs['number_of_iterations'] >= 3:
+      waves3 += 1
     counts = Counter(r.site for r in ev.releases)
     if any(c > 1 for c in counts.values()):
       multi_slip += 1
   print(
-      f'[tier1_long] max_avalanche_size={max_av} multi_slip_events={multi_slip}'
+      f'[tier1_long] n_events={n_events} max_avalanche_size={max_av} '
+      f'multi_slip_events={multi_slip} waves_ge3={waves3}'
   )
   assert max_av >= 1
+  assert multi_slip >= 50, f'multi_slip_events={multi_slip} < 50'
+  assert waves3 >= 20, f'waves_ge3={waves3} < 20'
