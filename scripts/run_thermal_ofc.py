@@ -69,6 +69,10 @@ MODEL_VERSION = THERMAL_MODEL_VERSION
 DEFAULTS = {
     "n": 2000,
     "n_events": 200_000,
+    # None = event-cap only (historical). Set e.g. 3.0 to stop at 3·t_load.
+    "t_target_tload": None,
+    # None = no wall-time cap. Seconds of simulation wall time per phase.
+    "wall_cap_s": None,
     "transient": 0,
     "seed": 0,
     "theta": 2.76e-5,
@@ -82,6 +86,16 @@ DEFAULTS = {
 }
 
 INIT_STRESS_MODES = ("random", "zero", "weiss")
+# Run-length / stop metadata: recorded in params.json + progress, never digested.
+RUN_LENGTH_KEYS = (
+    "n_events",
+    "t_target_tload",
+    "wall_cap_s",
+    "stop_reason",
+    "T_over_t_load",
+    "events_done",
+    "t_load",
+)
 
 
 def _num(value):
@@ -152,13 +166,24 @@ def build_params(
     d,
     init_stress=None,
     model_version=None,
+    t_target_tload=None,
+    wall_cap_s=None,
 ):
-  """Parameters that define one cached thermal catalog (plus shared athermal)."""
+  """Parameters that define one cached thermal catalog (plus shared athermal).
+
+  ``n_events``, ``t_target_tload``, and ``wall_cap_s`` are run-length targets /
+  caps stored in params.json but excluded from the physics digest so a finished
+  run can be extended without changing the cache path.
+  """
   if init_stress is None:
     init_stress = DEFAULTS["init_stress"]
   if model_version is None:
     model_version = THERMAL_MODEL_VERSION
-  return {
+  if t_target_tload is None:
+    t_target_tload = DEFAULTS["t_target_tload"]
+  if wall_cap_s is None:
+    wall_cap_s = DEFAULTS["wall_cap_s"]
+  out = {
       "model": MODEL_ID,
       "n": int(n),
       "m": int(n),
@@ -177,6 +202,19 @@ def build_params(
       "boundary_size": 0,
       "anneal_thresholds": True,
   }
+  if t_target_tload is not None:
+    out["t_target_tload"] = _num(t_target_tload)
+  if wall_cap_s is not None:
+    out["wall_cap_s"] = _num(wall_cap_s)
+  return out
+
+
+def t_load_from_params(params):
+  """Loading time unit t_load = 1 / (K v) with K = 4d/(1-d)."""
+  _, loading = weiss_loading(params["d"], params.get("v_plate", DEFAULTS["v_plate"]))
+  if loading <= 0:
+    return float("inf")
+  return 1.0 / float(loading)
 
 
 def is_legacy_model_version(model_version) -> bool:
@@ -195,6 +233,9 @@ def normalize_params(params):
   Catalogs written before ``model_version`` existed are labelled
   ``LEGACY_MODEL_VERSION`` for reading/indexing only. New runs always write
   ``THERMAL_MODEL_VERSION``.
+
+  Run-length fields (``n_events``, ``t_target_tload``, …) are kept when present
+  but never invented beyond ``n_events`` defaulting via callers / build_params.
   """
   out = dict(params)
   if "init_stress" not in out:
@@ -205,6 +246,12 @@ def normalize_params(params):
     out["model_version"] = LEGACY_MODEL_VERSION
   else:
     out["model_version"] = str(out["model_version"])
+  if "n_events" in out:
+    out["n_events"] = int(out["n_events"])
+  if out.get("t_target_tload") is not None:
+    out["t_target_tload"] = _num(out["t_target_tload"])
+  if out.get("wall_cap_s") is not None:
+    out["wall_cap_s"] = _num(out["wall_cap_s"])
   return out
 
 
@@ -219,15 +266,72 @@ def params_for_digest(params):
   colliding random/weiss keys with the zero family; ``model_version`` already
   separates current zero runs from legacy paths.
 
-  Derived run metadata such as ``mean0`` is stored in params.json but excluded
-  from the digest / mismatch checks (it is not an input parameter).
+  Run-length targets / stop metadata (``n_events``, ``t_target_tload``,
+  ``wall_cap_s``, ``stop_reason``, …) and derived fields such as ``mean0`` are
+  stored in params.json but excluded from the digest so extending a finished
+  run keeps the same cache path.
   """
   out = normalize_params(params)
   out.pop("mean0", None)
+  for key in RUN_LENGTH_KEYS:
+    out.pop(key, None)
   # model_version stays for every init mode (including zero / legacy).
   if out["init_stress"] == "zero":
     out = {key: value for key, value in out.items() if key != "init_stress"}
   return out
+
+
+def evaluate_stop(events_done, t_sim, wall_s, params):
+  """Return stop_reason if a run-length limit is met, else None.
+
+  Priority when several fire together: ``time_target``, then ``event_cap``,
+  then ``wall_cap``.
+  """
+  params = normalize_params(params)
+  t_load = t_load_from_params(params)
+  t_target = params.get("t_target_tload")
+  if t_target is not None and t_load < np.inf:
+    if float(t_sim) >= float(t_target) * t_load:
+      return "time_target"
+  if int(events_done) >= int(params["n_events"]):
+    return "event_cap"
+  wall_cap = params.get("wall_cap_s")
+  if wall_cap is not None and float(wall_s) >= float(wall_cap):
+    return "wall_cap"
+  return None
+
+
+def run_length_meta(params, *, events_done, t_sim, wall_s, stop_reason):
+  """Metadata block recorded in params.json / progress (not digested)."""
+  params = normalize_params(params)
+  t_load = t_load_from_params(params)
+  t_over = float(t_sim) / t_load if t_load < np.inf else None
+  meta = {
+      "n_events": int(params["n_events"]),
+      "t_target_tload": params.get("t_target_tload"),
+      "wall_cap_s": params.get("wall_cap_s"),
+      "t_load": t_load if t_load < np.inf else None,
+      "T_over_t_load": t_over,
+      "events_done": int(events_done),
+      "stop_reason": stop_reason,
+      "wall_s": float(wall_s),
+  }
+  return meta
+
+
+def targets_met(params, *, events_done, t_sim, wall_s):
+  """True if the requested run-length target/caps are already satisfied."""
+  return evaluate_stop(events_done, t_sim, wall_s, params) is not None
+
+
+def catalog_t_final(frame):
+  if frame is None or len(frame) == 0:
+    return 0.0
+  if "t" in frame.columns:
+    return float(frame["t"].iloc[-1])
+  if "dt" in frame.columns:
+    return float(np.cumsum(frame["dt"].to_numpy(dtype=float))[-1])
+  return 0.0
 
 
 def refuse_legacy_cache_write(dest, *, action="resume"):
@@ -365,7 +469,7 @@ def partial_exists(params):
 def argv_from_params(params):
   """CLI args that rebuild this parameter set."""
   params = normalize_params(params)
-  return [
+  argv = [
       "--n", str(params["n"]),
       "--n-events", str(params["n_events"]),
       "--transient", str(params["transient"]),
@@ -378,6 +482,53 @@ def argv_from_params(params):
       "--d", repr(params["d"]),
       "--init-stress", str(params["init_stress"]),
   ]
+  if params.get("t_target_tload") is not None:
+    argv.extend(["--t-target-tload", repr(params["t_target_tload"])])
+  if params.get("wall_cap_s") is not None:
+    argv.extend(["--wall-cap-s", repr(params["wall_cap_s"])])
+  return argv
+
+
+def cache_targets_met(params, dest=None):
+  """True if a finished/partial cache already meets the requested run length."""
+  dest = Path(dest) if dest is not None else cache_dir(params)
+  progress = _read_progress(dest)
+  phase_path = dest / "thermal.joblib"
+  if _num(params.get("theta", 0.0)) == 0.0 and (dest / "athermal.joblib").is_file():
+    phase_path = dest / "athermal.joblib"
+    if not phase_path.is_file():
+      phase_path = dest / "thermal.joblib"
+  t_sim = 0.0
+  events_done = 0
+  wall_s = 0.0
+  if progress:
+    events_done = int(progress.get("events_done", 0) or 0)
+    wall_s = float(progress.get("wall_s", 0.0) or 0.0)
+    if progress.get("T_over_t_load") is not None:
+      t_load = t_load_from_params(params)
+      if t_load < np.inf:
+        t_sim = float(progress["T_over_t_load"]) * t_load
+    # Prefer phase meta when available.
+    phases = progress.get("phases") or {}
+    th = phases.get("thermal") or {}
+    if th.get("events_done") is not None:
+      events_done = max(events_done, int(th["events_done"]))
+    if th.get("wall_s") is not None:
+      wall_s = max(wall_s, float(th["wall_s"]))
+    if th.get("T_over_t_load") is not None:
+      t_load = t_load_from_params(params)
+      if t_load < np.inf:
+        t_sim = max(t_sim, float(th["T_over_t_load"]) * t_load)
+  if phase_path.is_file():
+    try:
+      frame = joblib.load(phase_path)
+      t_sim = max(t_sim, catalog_t_final(frame))
+      events_done = max(events_done, len(frame))
+    except Exception:
+      pass
+  return targets_met(
+      params, events_done=events_done, t_sim=t_sim, wall_s=wall_s
+  )
 
 
 def load_catalogs(params):
@@ -424,14 +575,25 @@ def _ensure_run_dir(params, force=False):
     shutil.rmtree(dest)
   dest.mkdir(parents=True, exist_ok=True)
   params_path = dest / "params.json"
+  params = normalize_params(params)
   if params_path.is_file():
     if not force:
       refuse_legacy_cache_write(dest, action="resume/extend")
     saved = json.loads(params_path.read_text())
     if canonical_json(saved) != canonical_json(params):
       raise RuntimeError(f"Cache parameter mismatch in {dest}")
+    # Refresh run-length targets on disk (not digested) for extend requests.
+    merged = normalize_params({**saved, **params})
+    for key in RUN_LENGTH_KEYS:
+      if key in params:
+        merged[key] = params[key]
+      elif key in ("stop_reason", "T_over_t_load", "events_done", "t_load"):
+        # Keep prior completion metadata until the new run finishes.
+        if key in saved:
+          merged[key] = saved[key]
+    _write_json_atomic(params_path, merged)
   else:
-    _write_json_atomic(params_path, normalize_params(params))
+    _write_json_atomic(params_path, params)
   return dest
 
 
@@ -693,6 +855,23 @@ def load_rate_lattice(params, cache, n_warmup=400, device="cpu"):
   return grid, source
 
 
+def _merge_run_meta_into_params(dest, params, meta):
+  """Update params.json with run-length metadata (digest-neutral fields)."""
+  params_path = Path(dest) / "params.json"
+  saved = normalize_params(params)
+  if params_path.is_file():
+    try:
+      on_disk = json.loads(params_path.read_text())
+      saved = normalize_params({**on_disk, **saved})
+    except (OSError, json.JSONDecodeError):
+      pass
+  for key, value in meta.items():
+    if value is not None:
+      saved[key] = value
+  _write_json_atomic(params_path, saved)
+  return saved
+
+
 def _run_one(
     theta,
     params,
@@ -709,12 +888,19 @@ def _run_one(
 ):
   """Simulate one catalog phase with optional mid-run checkpoints.
 
-  ``stop_after`` stops after that many *new* events in this call (tests).
+  Stops at the first of: ``t_target_tload * t_load``, ``n_events`` (cap), or
+  ``wall_cap_s``. ``stop_after`` stops after that many *new* events (tests).
+
+  Extending a finished phase to a longer time/event target resumes from the
+  lattice checkpoint (same digest) rather than restarting.
   """
+  params = normalize_params(params)
   if resume:
     refuse_legacy_cache_write(dest, action="resume")
   phase_path = dest / f"{phase}.joblib"
-  target = int(params["n_events"])
+  event_cap = int(params["n_events"])
+  t_load = t_load_from_params(params)
+  t_target = params.get("t_target_tload")
   progress = _read_progress(dest) if resume else None
   phases_meta = {
       "thermal": {"events_done": 0, "wall_s": 0.0},
@@ -728,7 +914,84 @@ def _run_one(
   if resume and phase_path.is_file():
     frame = joblib.load(phase_path)
     wall = float(phases_meta.get(phase, {}).get("wall_s", 0.0))
-    return frame, wall
+    t_sim = catalog_t_final(frame)
+    if targets_met(
+        params, events_done=len(frame), t_sim=t_sim, wall_s=wall
+    ):
+      stop_reason = evaluate_stop(len(frame), t_sim, wall, params)
+      meta = run_length_meta(
+          params,
+          events_done=len(frame),
+          t_sim=t_sim,
+          wall_s=wall,
+          stop_reason=stop_reason,
+      )
+      phases_meta[phase] = {
+          **dict(phases_meta.get(phase) or {}),
+          "events_done": int(len(frame)),
+          "wall_s": float(wall),
+          "T_over_t_load": meta["T_over_t_load"],
+          "stop_reason": stop_reason,
+      }
+      _write_json_atomic(
+          dest / "progress.json",
+          {
+              "phase": "athermal" if phase == "thermal" else "done",
+              "events_done": int(len(frame)),
+              "target_events": int(event_cap),
+              "t_target_tload": params.get("t_target_tload"),
+              "wall_cap_s": params.get("wall_cap_s"),
+              "stop_reason": stop_reason,
+              "T_over_t_load": meta["T_over_t_load"],
+              "t_load": meta["t_load"],
+              "wall_s": float(wall),
+              "last_ckpt": "checkpoints/latest",
+              "phases": phases_meta,
+              "store_failed_ij": bool(store_failed_ij),
+          },
+      )
+      _merge_run_meta_into_params(dest, params, meta)
+      return frame, wall
+    # Extend: retire the finished phase file and continue from checkpoint.
+    print(
+        f"extend {phase}: have T/t_load="
+        f"{(t_sim / t_load) if t_load < np.inf else float('nan'):.4g} "
+        f"events={len(frame)}; target t_target_tload={t_target} "
+        f"n_events_cap={event_cap}",
+        flush=True,
+    )
+    retired = phase_path.with_suffix(".joblib.before_extend")
+    phase_path.replace(retired)
+    # Ensure chunk catalog exists for continuation.
+    chunk_folder = _chunk_dir(dest, phase)
+    if not chunk_folder.is_dir() or not any(chunk_folder.glob("*.joblib")):
+      write_catalog_chunk(
+          dest,
+          phase,
+          0,
+          len(frame),
+          frame.to_dict(orient="records"),
+          store_failed_ij=store_failed_ij,
+      )
+    if progress is None:
+      progress = {
+          "phase": phase,
+          "events_done": len(frame),
+          "target_events": event_cap,
+          "wall_s": wall,
+          "phases": phases_meta,
+      }
+    else:
+      progress = dict(progress)
+      progress["phase"] = phase
+      progress["events_done"] = max(
+          int(progress.get("events_done", 0) or 0), len(frame)
+      )
+    phases_meta[phase] = {
+        "events_done": len(frame),
+        "wall_s": wall,
+        "T_over_t_load": (t_sim / t_load) if t_load < np.inf else None,
+    }
 
   events_done = 0
   wall = float(phases_meta.get(phase, {}).get("wall_s", 0.0))
@@ -742,20 +1005,34 @@ def _run_one(
   restored = False
 
   latest_state = dest / "checkpoints" / "latest" / "state.joblib"
-  if (
+  can_resume_state = (
       resume
-      and progress is not None
-      and progress.get("phase") == phase
-      and int(progress.get("events_done", 0)) > 0
       and latest_state.is_file()
-  ):
+      and (
+          (
+              progress is not None
+              and progress.get("phase") == phase
+              and int(progress.get("events_done", 0)) > 0
+          )
+          or (phases_meta.get(phase, {}).get("events_done", 0) > 0)
+      )
+  )
+  if can_resume_state:
     state = joblib.load(latest_state)
     # Restore tracker/mean0 from checkpoint; never call
     # _reset_mean_stress_tracker after this (mean0 stays the original run's).
     grid.load_resume_state(
         state, mean0_from_params=_mean0_from_params_file(dest),
     )
-    events_done = int(progress.get("events_done", 0))
+    events_done = int(
+        (progress or {}).get(
+            "events_done", phases_meta.get(phase, {}).get("events_done", 0)
+        )
+        or 0
+    )
+    events_done = max(
+        events_done, int(phases_meta.get(phase, {}).get("events_done", 0) or 0)
+    )
     # Older runs kept the whole catalog in catalog_partial.joblib.
     chunk_folder = _chunk_dir(dest, phase)
     if not chunk_folder.is_dir() or not any(chunk_folder.glob("*.joblib")):
@@ -773,8 +1050,11 @@ def _run_one(
           )
           events_done = max(events_done, len(legacy_rows))
     restored = True
+    t_now = float(getattr(grid, "time", 0.0))
     print(
-        f"resume {phase} at {events_done}/{target} from {latest_state.parent}",
+        f"resume {phase} at {events_done}/{event_cap} "
+        f"T/t_load={(t_now / t_load) if t_load < np.inf else float('nan'):.4g} "
+        f"from {latest_state.parent}",
         flush=True,
     )
 
@@ -796,14 +1076,27 @@ def _run_one(
     _write_json_atomic(params_path, saved)
 
   started_events = events_done
-  while events_done < target:
+  stop_reason = None
+  while True:
+    t_sim = float(getattr(grid, "time", 0.0))
+    stop_reason = evaluate_stop(events_done, t_sim, wall, params)
+    if stop_reason is not None:
+      break
     if stop_after is not None and (events_done - started_events) >= stop_after:
       break
-    remaining = target - events_done
+    remaining_events = event_cap - events_done
     if stop_after is not None:
-      remaining = min(remaining, stop_after - (events_done - started_events))
-    chunk = min(int(checkpoint_every), remaining)
+      remaining_events = min(
+          remaining_events, stop_after - (events_done - started_events)
+      )
+    chunk = min(int(checkpoint_every), remaining_events)
+    # Near a time target, take single-event steps so we do not overshoot by a
+    # full checkpoint window (important at high event rates).
+    if t_target is not None and t_load < np.inf and chunk > 1:
+      if t_sim >= 0.85 * float(t_target) * t_load:
+        chunk = 1
     if chunk <= 0:
+      stop_reason = evaluate_stop(events_done, t_sim, wall, params) or "event_cap"
       break
     grid.observables = []
     t0 = time.perf_counter()
@@ -821,44 +1114,76 @@ def _run_one(
     )
     # Drop chunk rows immediately; only the lattice stays resident.
     grid.observables = []
+    t_sim = float(getattr(grid, "time", 0.0))
+    t_over = (t_sim / t_load) if t_load < np.inf else None
     phases_meta[phase] = {
         "events_done": int(events_done),
         "wall_s": float(wall),
+        "T_over_t_load": t_over,
     }
     write_checkpoint(
         dest,
         phase=phase,
         events_done=events_done,
-        target_events=target,
+        target_events=event_cap,
         wall_s=wall,
         state=grid.export_resume_state(),
         phases_meta=phases_meta,
     )
     rate = events_done / max(wall, 1e-9)
+    t_tgt_str = (
+        f" T/t_load={t_over:.4g}/{t_target}" if t_target is not None else ""
+    )
     print(
-        f"checkpoint {phase} {events_done}/{target} ({wall:.1f}s, {rate:.0f} ev/s)",
+        f"checkpoint {phase} {events_done}/{event_cap}{t_tgt_str} "
+        f"({wall:.1f}s, {rate:.0f} ev/s)",
         flush=True,
     )
 
   catalog_rows = load_catalog_chunks(dest, phase)
-  if events_done < target:
+  t_sim = float(getattr(grid, "time", 0.0))
+  if stop_reason is None:
+    # Interrupted early (stop_after) without hitting a declared cap.
     return _catalog_from_rows(catalog_rows), wall
 
   frame = _catalog_from_rows(catalog_rows)
+  # Prefer catalog clock if present (matches stored rows).
+  t_sim = max(t_sim, catalog_t_final(frame))
+  meta = run_length_meta(
+      params,
+      events_done=events_done,
+      t_sim=t_sim,
+      wall_s=wall,
+      stop_reason=stop_reason,
+  )
+  phases_meta[phase] = {
+      "events_done": int(events_done),
+      "wall_s": float(wall),
+      "T_over_t_load": meta["T_over_t_load"],
+      "stop_reason": stop_reason,
+  }
   joblib.dump(frame, phase_path)
-  phases_meta[phase] = {"events_done": int(target), "wall_s": float(wall)}
   next_phase = "athermal" if phase == "thermal" else "done"
-  _write_json_atomic(
-      dest / "progress.json",
-      {
-          "phase": next_phase,
-          "events_done": int(target if next_phase == "done" else 0),
-          "target_events": int(target),
-          "wall_s": float(wall),
-          "last_ckpt": "checkpoints/latest",
-          "phases": phases_meta,
-          "store_failed_ij": bool(store_failed_ij),
-      },
+  progress_payload = {
+      "phase": next_phase,
+      "events_done": int(events_done if next_phase == "done" else 0),
+      "target_events": int(event_cap),
+      "t_target_tload": params.get("t_target_tload"),
+      "wall_cap_s": params.get("wall_cap_s"),
+      "stop_reason": stop_reason,
+      "T_over_t_load": meta["T_over_t_load"],
+      "t_load": meta["t_load"],
+      "wall_s": float(wall),
+      "last_ckpt": "checkpoints/latest",
+      "phases": phases_meta,
+      "store_failed_ij": bool(store_failed_ij),
+  }
+  _write_json_atomic(dest / "progress.json", progress_payload)
+  _merge_run_meta_into_params(dest, params, meta)
+  print(
+      f"finished {phase}: stop_reason={stop_reason} events={events_done} "
+      f"T/t_load={meta['T_over_t_load']}",
+      flush=True,
   )
   return frame, wall
 
@@ -928,17 +1253,19 @@ def ensure_athermal(
 ):
   """Load or simulate the shared athermal catalog for this parameter family.
 
-  Returns ``(frame, wall_s, reused)``.
+  Returns ``(frame, wall_s, reused)``. Extends an existing athermal cache when
+  the requested run length exceeds what is already stored.
   """
   with _athermal_lock(params):
-    if not force:
+    ath_params = athermal_params(params)
+    ath_dest = athermal_cache_dir(ath_params)
+    if not force and cache_targets_met(ath_params, ath_dest):
       existing = find_athermal_path(params)
       if existing is not None:
         shared = _materialize_shared_athermal(params, existing)
         print(f"reusing athermal {shared} (from {existing})", flush=True)
         return joblib.load(shared), 0.0, True
 
-    ath_params = athermal_params(params)
     dest = _ensure_run_dir(ath_params, force=force)
     print(
         f"running shared athermal seed={ath_params['seed']} n={ath_params['n']} "
@@ -970,19 +1297,23 @@ def run_and_cache(
     store_failed_ij=False,
     fast_cuda=False,
 ):
-  """Return cached catalogs, simulating only when this parameter set is new."""
+  """Return cached catalogs, simulating only when this parameter set is new.
+
+  If a finished cache exists but the requested ``t_target_tload`` / event cap is
+  longer, the run is extended from the checkpoint (same digest).
+  """
+  params = normalize_params(params)
   path = cache_dir(params)
-  if cache_exists(params) and not force:
-    # Finished current-physics cache: read-only hit (legacy digests never match
-    # current params_for_digest, so they cannot cache-hit here).
+  if cache_exists(params) and not force and cache_targets_met(params, path):
+    # Finished current-physics cache meeting the requested run length.
     print(f"cache hit {path}", flush=True)
     return load_catalogs(params)
-  if resume and not force and partial_exists(params):
+  if resume and not force and (partial_exists(params) or cache_exists(params)):
     refuse_legacy_cache_write(path, action="resume")
   is_athermal = _num(params["theta"]) == 0.0
   lock_ctx = _athermal_lock(params) if is_athermal else contextlib.nullcontext()
   with lock_ctx:
-    if cache_exists(params) and not force:
+    if cache_exists(params) and not force and cache_targets_met(params, path):
       print(f"cache hit {path}", flush=True)
       return load_catalogs(params)
     dest = _ensure_run_dir(params, force=force)
@@ -1028,10 +1359,21 @@ def run_and_cache(
           store_failed_ij=store_failed_ij,
           fast_cuda=fast_cuda,
       )
-    if len(thermal) < params["n_events"] or len(athermal) < params["n_events"]:
+    th_t = catalog_t_final(thermal)
+    ath_ok = cache_targets_met(
+        {**params, "theta": 0.0},
+        athermal_cache_dir(params),
+    ) if not is_athermal else True
+    th_ok = targets_met(
+        params, events_done=len(thermal), t_sim=th_t, wall_s=wall_th
+    )
+    if not th_ok or (not is_athermal and not ath_ok and len(athermal) == 0):
       print(
           f"incomplete run at {dest}: thermal={len(thermal)} "
-          f"athermal={len(athermal)} target={params['n_events']}",
+          f"T/t_load="
+          f"{(th_t / t_load_from_params(params)) if t_load_from_params(params) < np.inf else float('nan'):.4g} "
+          f"athermal={len(athermal)} n_events_cap={params['n_events']} "
+          f"t_target_tload={params.get('t_target_tload')}",
           flush=True,
       )
       return thermal, athermal
@@ -1039,10 +1381,15 @@ def run_and_cache(
     phases = dict(progress.get("phases") or {})
     phases.setdefault(
         "thermal",
-        {"events_done": int(params["n_events"]), "wall_s": float(wall_th)},
+        {
+            "events_done": int(len(thermal)),
+            "wall_s": float(wall_th),
+            "stop_reason": progress.get("stop_reason"),
+            "T_over_t_load": progress.get("T_over_t_load"),
+        },
     )
     phases["athermal"] = {
-        "events_done": int(params["n_events"]),
+        "events_done": int(len(athermal)),
         "wall_s": float(wall_ath),
         "reused": bool(reused),
     }
@@ -1050,8 +1397,16 @@ def run_and_cache(
         dest / "progress.json",
         {
             "phase": "done",
-            "events_done": int(params["n_events"]),
+            "events_done": int(len(thermal)),
             "target_events": int(params["n_events"]),
+            "t_target_tload": params.get("t_target_tload"),
+            "wall_cap_s": params.get("wall_cap_s"),
+            "stop_reason": progress.get("stop_reason") or phases["thermal"].get(
+                "stop_reason"
+            ),
+            "T_over_t_load": progress.get("T_over_t_load") or phases["thermal"].get(
+                "T_over_t_load"
+            ),
             "wall_s": float(wall_th + wall_ath),
             "last_ckpt": progress.get("last_ckpt"),
             "phases": phases,
@@ -1071,7 +1426,27 @@ def run_and_cache(
 def _parser():
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--n", type=int, default=DEFAULTS["n"])
-  parser.add_argument("--n-events", type=int, default=DEFAULTS["n_events"])
+  parser.add_argument(
+      "--n-events",
+      type=int,
+      default=DEFAULTS["n_events"],
+      help="Hard event-count cap (stop reason event_cap). Not part of the digest.",
+  )
+  parser.add_argument(
+      "--t-target-tload",
+      type=float,
+      default=None,
+      help=(
+          "Stop when simulation time T reaches this many loading times "
+          "t_load=1/(K v). Recorded as run metadata; not part of the digest."
+      ),
+  )
+  parser.add_argument(
+      "--wall-cap-s",
+      type=float,
+      default=None,
+      help="Hard wall-time cap in seconds per phase (stop reason wall_cap).",
+  )
   parser.add_argument("--transient", type=int, default=DEFAULTS["transient"])
   parser.add_argument("--seed", type=int, default=DEFAULTS["seed"])
   parser.add_argument("--theta", type=float, default=DEFAULTS["theta"])
@@ -1188,16 +1563,23 @@ def main(argv=None):
       v_plate=args.v_plate,
       d=d_val,
       init_stress=args.init_stress,
+      t_target_tload=args.t_target_tload,
+      wall_cap_s=args.wall_cap_s,
   )
   alpha, loading = weiss_loading(params["d"], params["v_plate"])
   k_val = 4.0 * params["d"] / (1.0 - params["d"])
   t_e = params["omega0"] * params["theta"] / loading
+  t_load = t_load_from_params(params)
   print(
       f"n={params['n']} d={params['d']:.6g} alpha={alpha:.6f} k={k_val:.6g} "
-      f"loading_rate={loading:.6g} theta={params['theta']:.6g} Te={t_e:.3e} "
+      f"loading_rate={loading:.6g} t_load={t_load:.6g} "
+      f"theta={params['theta']:.6g} Te={t_e:.3e} "
       f"omega0={params['omega0']:.6g} delta_th={params['delta_th']} "
       f"init_stress={params['init_stress']} "
       f"model_version={params['model_version']} seed={params['seed']} "
+      f"n_events_cap={params['n_events']} "
+      f"t_target_tload={params.get('t_target_tload')} "
+      f"wall_cap_s={params.get('wall_cap_s')} "
       f"device={args.device} "
       f"fast_cuda={use_fast_cuda} store_failed_ij={args.store_failed_ij} "
       f"checkpoint_every={args.checkpoint_every}",
