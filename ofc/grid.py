@@ -982,9 +982,8 @@ class NNCoulombFrictionGrid(BaseGrid):
         'alpha_bulk': self.alpha_bulk,
     })
 
-  def _update_step(self):
-    dt = self._drive()
-    topple_stats = self._topple()
+  def _compose_event_observables(self, dt, topple_stats):
+    """Advance clock, update mean-stress tracker, end instrument, build obs."""
     self.time += dt
     loading_increment = 0.0
     injection_sum = 0.0
@@ -1009,7 +1008,7 @@ class NNCoulombFrictionGrid(BaseGrid):
       self._mean_stress_events += 1
       mean_drift = float('nan')
     self._instr_end_event()
-    observables = {
+    return {
         'dt': dt,
         't': self.time,
         'number_of_iterations': topple_stats['number_of_iterations'],
@@ -1026,7 +1025,11 @@ class NNCoulombFrictionGrid(BaseGrid):
         'mean_stress_drift': mean_drift,
         'injection_sum': injection_sum,
     }
-    return observables
+
+  def _update_step(self):
+    dt = self._drive()
+    topple_stats = self._topple()
+    return self._compose_event_observables(dt, topple_stats)
 
   def _drive(self):
     self._instr_begin_event()
@@ -1129,7 +1132,7 @@ class NNCoulombFrictionGrid(BaseGrid):
     released[indices[:, 0], indices[:, 1]] = stresses
     self._add_nn4(released)
 
-  def _topple(self):
+  def _topple(self, wave_callback=None):
     xp = self.xp
     failed_once = xp.zeros_like(self.grid, dtype=bool)
     releases = xp.zeros_like(self.grid, dtype=xp.int64)
@@ -1180,6 +1183,8 @@ class NNCoulombFrictionGrid(BaseGrid):
       if not self.periodic:
         self._clean_boundary_inplace(self.grid, 0.0)
       number_of_iterations += 1
+      if wave_callback is not None:
+        wave_callback(number_of_iterations, indices)
       active_sites = self._active_mask()
 
     if (
@@ -1746,8 +1751,12 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
         'failed_ij': failed_ij,
     }
 
-  def _topple(self):
+  def _topple(self, wave_callback=None):
     if self._can_use_fast_cuda():
+      if wave_callback is not None:
+        raise ValueError(
+            'wave_callback is unsupported on the fast CUDA topple path'
+        )
       return self._topple_fast_cuda()
     xp = self.xp
     failed_once = xp.zeros_like(self.grid, dtype=bool)
@@ -1805,6 +1814,8 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
       if not self.periodic:
         self._clean_boundary_inplace(self.grid, 0.0)
       number_of_iterations += 1
+      if wave_callback is not None:
+        wave_callback(number_of_iterations, indices)
       active_sites = self._active_mask()
 
     if (
@@ -1841,8 +1852,9 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
   ):
     """Run one exact thermal OFC step while recording wave-by-wave stress frames.
 
-    Advances the lattice bit-identically to ``_update_step()`` while capturing
-    a compact cropped stack of stress frames:
+    Advances the lattice bit-identically to ``_update_step()`` (same ``_topple``
+    wave loop, instrumentation, and mean-stress tracker) while capturing a
+    compact cropped stack of stress frames:
       - frame ``0``: ``Before`` (pre-drive stress right before this event),
       - frames ``1..W``: ``Wave 1`` .. ``Wave W`` (after each parallel toppling
         wave during the avalanche),
@@ -1858,80 +1870,60 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
     stress_before_full = self.to_numpy(self.grid).copy()
     prev_grid = self.grid.copy()
 
-    dt = self._drive()
-    failed_once = xp.zeros_like(self.grid, dtype=bool)
-    releases = xp.zeros_like(self.grid, dtype=xp.int64)
-    released_stress = 0.0
-    number_of_iterations = 0
-
-    initiator_x = self._initiator_x
-    initiator_y = self._initiator_y
-    initiator_type = self._initiator_type
-    initiator_gap = self._initiator_gap
-    active_sites = self._fail_mask_wave0()
-    if initiator_x < 0 and bool(active_sites.any()):
-      first = xp.stack(xp.where(active_sites), axis=1)[0]
-      initiator_x, initiator_y = int(first[0]), int(first[1])
-
     wave_deltas = []
     wave_active_xy = []
     wave_active_counts = [0]
+    release_counts = xp.zeros_like(self.grid, dtype=xp.int64)
 
-    while bool(active_sites.any()):
-      indices = xp.stack(xp.where(active_sites), axis=1)
+    def on_wave(wave_index, indices):
+      nonlocal prev_grid
       xs = indices[:, 0]
       ys = indices[:, 1]
-      stresses = self.grid[xs, ys].copy()
-      released_stress += float(stresses.sum())
-      self.grid[xs, ys] = 0.0
-      failed_once[xs, ys] = True
-      releases[xs, ys] += 1
-      self._anneal_sites(xs, ys)
-      self._redistribute_failed(indices, stresses)
-      if not self.periodic:
-        self._clean_boundary_inplace(self.grid, 0.0)
-      number_of_iterations += 1
+      release_counts[xs, ys] += 1
+      if max_waves is not None and wave_index > int(max_waves):
+        return
+      changed = self.grid != prev_grid
+      c_idx = xp.stack(xp.where(changed), axis=1)
+      if c_idx.shape[0] > 0:
+        c_np = self.to_numpy(c_idx)
+        c_vals = self.to_numpy(self.grid[c_idx[:, 0], c_idx[:, 1]])
+      else:
+        c_np = np.zeros((0, 2), dtype=np.int64)
+        c_vals = np.zeros((0,), dtype=np.float64)
+      wave_deltas.append((c_np, c_vals))
+      wave_active_xy.append(self.to_numpy(indices))
+      wave_active_counts.append(int(indices.shape[0]))
+      prev_grid = self.grid.copy()
 
-      if max_waves is None or number_of_iterations <= int(max_waves):
-        changed = self.grid != prev_grid
-        c_idx = xp.stack(xp.where(changed), axis=1)
-        if c_idx.shape[0] > 0:
-          c_np = self.to_numpy(c_idx)
-          c_vals = self.to_numpy(self.grid[c_idx[:, 0], c_idx[:, 1]])
-        else:
-          c_np = np.zeros((0, 2), dtype=np.int64)
-          c_vals = np.zeros((0,), dtype=np.float64)
-        wave_deltas.append((c_np, c_vals))
-        wave_active_xy.append(self.to_numpy(indices))
-        wave_active_counts.append(int(indices.shape[0]))
-        prev_grid = self.grid.copy()
-
-      active_sites = self._active_mask()
-
-    if (
-        number_of_iterations > 0
-        and self.redistributor is not None
-        and hasattr(self.redistributor, 'maybe_update')
-    ):
-      self.redistributor.maybe_update(self.rng)
-
-    self._clear_initiator()
-    avalanche_size, number_of_releases, failed_ij = self._summarize_failures(
-        failed_once, releases
+    dt = self._drive()
+    topple_stats = self._topple(wave_callback=on_wave)
+    observables = self._compose_event_observables(dt, topple_stats)
+    observables['failed_ij'] = self._last_failed_ij
+    released_stress = float(observables['released_stress'])
+    observables['m_w'] = (
+        float((2.0 / 3.0) * np.log10(released_stress))
+        if released_stress > 0
+        else float('nan')
     )
-    self._last_failed_ij = failed_ij
-    self.time += dt
+
+    number_of_iterations = int(observables['number_of_iterations'])
+    initiator_x = int(observables['initiator_x'])
+    initiator_y = int(observables['initiator_y'])
+    failed_ij = observables['failed_ij']
 
     stress_after_full = self.to_numpy(self.grid).copy()
     gaps_after_full = self.to_numpy(self._gaps()).copy()
+    releases_np = self.to_numpy(release_counts)
 
     # Non-mutating peek at the next (+1) nucleation so we know where the next
     # aftershock lands and can append a settled "After" frame.
     next_info = None
     stress_next_full = None
     if include_next_after:
+      was_instrument = self.instrument
       post_state = self.export_resume_state()
       try:
+        self.instrument = False
         dt_next = self._drive()
         nix = self._initiator_x
         niy = self._initiator_y
@@ -1946,6 +1938,7 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
             'dt': float(dt_next),
         }
       finally:
+        self.instrument = was_instrument
         self.load_resume_state(post_state)
 
     # Determine bounding crop around failed_ij (or initiator if empty).
@@ -2013,35 +2006,18 @@ class ThermalOFCGrid(NNCoulombFrictionCountTime):
 
     if truncated:
       stress_frames[f_idx] = stress_after_full[x0:x1, y0:y1]
-      cum_releases[f_idx] = self.to_numpy(releases)[x0:x1, y0:y1].astype(np.int32)
+      cum_releases[f_idx] = releases_np[x0:x1, y0:y1].astype(np.int32)
       wave_active_counts.append(0)
       frame_labels.append(f'Wave {number_of_iterations} (final)')
       f_idx += 1
 
     if n_extra_after:
       stress_frames[f_idx] = stress_next_full[x0:x1, y0:y1]
-      cum_releases[f_idx] = self.to_numpy(releases)[x0:x1, y0:y1].astype(np.int32)
+      cum_releases[f_idx] = releases_np[x0:x1, y0:y1].astype(np.int32)
       wave_active_counts.append(0)
       frame_labels.append('After (+1 ready)')
       f_idx += 1
 
-    m_w = (2.0 / 3.0) * np.log10(released_stress) if released_stress > 0 else float('nan')
-    observables = {
-        'dt': dt,
-        't': self.time,
-        'number_of_iterations': number_of_iterations,
-        'avalanche_size': avalanche_size,
-        'number_of_releases': number_of_releases,
-        's': avalanche_size,
-        'm': helmstetter_magnitude(avalanche_size),
-        'm_w': float(m_w),
-        'released_stress': released_stress,
-        'initiator_x': initiator_x,
-        'initiator_y': initiator_y,
-        'initiator_type': initiator_type,
-        'initiator_gap': initiator_gap,
-        'failed_ij': failed_ij,
-    }
     return {
         'stress_frames': stress_frames,
         'cum_releases': cum_releases,

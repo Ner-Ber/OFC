@@ -2075,17 +2075,92 @@ class TestAvalancheProgression(unittest.TestCase):
     finally:
       plt.close(fig_lin_w)
 
-  def test_capture_step_stress_frames_and_plotly_diffs(self):
-    import tempfile
-    from pathlib import Path
-    import ofc.utils.figure_utils as fu
-
-    # Two identical ThermalOFCGrid instances: compare _update_step vs capture_step_stress_frames.
+  def test_capture_step_stress_frames_matches_update_step(self):
+    """capture_step_stress_frames shares _topple; bit-identical to _update_step."""
     kw = dict(
         theta=1e-3, omega0=1e8, loading_rate=1e-3,
         anneal_thresholds=True, delta_th=0.1,
         f_s=1.0, increment=1e-3, alpha=0.245,
-        n=16, m=16, periodic=True, seed=11, store_every=0, store_failed_ij=True,
+        n=16, m=16, periodic=True, seed=11, store_every=0,
+        store_failed_ij=True, instrument=True,
+    )
+    g_ref = grid.ThermalOFCGrid(**kw)
+    g_cap = grid.ThermalOFCGrid(**kw)
+    g_ref._reset_mean_stress_tracker()
+    g_cap._reset_mean_stress_tracker()
+    multi_wave = 0
+    for _ in range(50):
+      st = g_ref.export_resume_state()
+      g_cap.load_resume_state(st)
+      n_log_ref = len(g_ref.event_log)
+      obs_ref = g_ref._update_step()
+      captured = g_cap.capture_step_stress_frames(
+          pad=3, include_next_after=True,
+      )
+      obs_cap = captured['observables']
+      if obs_ref['number_of_iterations'] >= 2:
+        multi_wave += 1
+      np.testing.assert_array_equal(g_cap.grid, g_ref.grid)
+      np.testing.assert_array_equal(g_cap.threshold, g_ref.threshold)
+      self.assertEqual(
+          g_cap.rng.bit_generator.state, g_ref.rng.bit_generator.state,
+      )
+      self.assertAlmostEqual(g_cap.time, g_ref.time, places=14)
+      self.assertAlmostEqual(
+          g_cap._tracked_mean, g_ref._tracked_mean, places=12,
+      )
+      self.assertEqual(
+          g_cap._mean_stress_events, g_ref._mean_stress_events,
+      )
+      for key in (
+          'dt', 't', 'number_of_iterations', 'avalanche_size',
+          'number_of_releases', 'released_stress', 'initiator_x',
+          'initiator_y', 'initiator_type', 'mean_stress',
+          'mean_stress_drift', 'injection_sum',
+      ):
+        v0, v1 = obs_ref[key], obs_cap[key]
+        if isinstance(v0, float) or isinstance(v1, float):
+          if np.isnan(v0) and np.isnan(v1):
+            continue
+          self.assertAlmostEqual(float(v0), float(v1), places=12, msg=key)
+        else:
+          self.assertEqual(v0, v1, msg=key)
+      self.assertEqual(len(g_cap.event_log), len(g_ref.event_log))
+      self.assertEqual(len(g_ref.event_log), n_log_ref + 1)
+      ev_ref = g_ref.event_log[-1]
+      ev_cap = g_cap.event_log[-1]
+      self.assertEqual(len(ev_cap.releases), len(ev_ref.releases))
+      for r0, r1 in zip(ev_ref.releases, ev_cap.releases):
+        self.assertEqual(r0.site, r1.site)
+        self.assertEqual(r0.wave_index, r1.wave_index)
+        self.assertAlmostEqual(
+            r0.amount_released, r1.amount_released, places=12,
+        )
+        self.assertEqual(r0.cause, r1.cause)
+      n_waves = obs_ref['number_of_iterations']
+      self.assertEqual(
+          captured['stress_frames'].shape[0], n_waves + 2,
+      )
+      self.assertEqual(captured['frame_labels'][0], 'Before')
+      self.assertIn('After', captured['frame_labels'][-1])
+    self.assertGreaterEqual(multi_wave, 1)
+
+  def test_capture_step_stress_frames_plotly_diffs(self):
+    """Plotly frame diffs; skipped when plotly is not installed."""
+    try:
+      import plotly  # noqa: F401
+    except ImportError:
+      self.skipTest('plotly not installed')
+    import tempfile
+    from pathlib import Path
+    import ofc.utils.figure_utils as fu
+
+    kw = dict(
+        theta=1e-3, omega0=1e8, loading_rate=1e-3,
+        anneal_thresholds=True, delta_th=0.1,
+        f_s=1.0, increment=1e-3, alpha=0.245,
+        n=16, m=16, periodic=True, seed=11, store_every=0,
+        store_failed_ij=True,
     )
     g_ref = grid.ThermalOFCGrid(**kw)
     g_cap = grid.ThermalOFCGrid(**kw)
@@ -2093,46 +2168,20 @@ class TestAvalancheProgression(unittest.TestCase):
       g_ref._update_step()
       g_cap._update_step()
 
-    # Advance until a multi-wave event occurs, checking bit-identity on the captured step.
     captured = None
     for _ in range(80):
       st = g_ref.export_resume_state()
       obs_ref = g_ref._update_step()
       if obs_ref['number_of_iterations'] >= 2:
         g_cap.load_resume_state(st)
-        captured = g_cap.capture_step_stress_frames(pad=3, include_next_after=True)
+        captured = g_cap.capture_step_stress_frames(
+            pad=3, include_next_after=True,
+        )
         break
       g_cap._update_step()
 
     self.assertIsNotNone(captured)
-    np.testing.assert_array_equal(g_cap.grid, g_ref.grid)
-    np.testing.assert_array_equal(g_cap.threshold, g_ref.threshold)
-    self.assertAlmostEqual(g_cap.time, g_ref.time, places=14)
-    self.assertEqual(
-        captured['observables']['avalanche_size'], obs_ref['avalanche_size']
-    )
-    self.assertEqual(
-        captured['observables']['number_of_iterations'],
-        obs_ref['number_of_iterations'],
-    )
-    self.assertEqual(
-        captured['observables']['number_of_releases'],
-        obs_ref['number_of_releases'],
-    )
-    # Next step after capture must remain bit-identical (peek did not corrupt RNG/state).
-    obs_next_ref = g_ref._update_step()
-    obs_next_cap = g_cap._update_step()
-    self.assertEqual(obs_next_cap['avalanche_size'], obs_next_ref['avalanche_size'])
-    self.assertEqual(obs_next_cap['initiator_x'], obs_next_ref['initiator_x'])
-    self.assertEqual(obs_next_cap['initiator_y'], obs_next_ref['initiator_y'])
-
-    n_waves = obs_ref['number_of_iterations']
     sf = captured['stress_frames']
-    self.assertEqual(sf.shape[0], n_waves + 2)  # Before + Waves 1..W + After
-    self.assertEqual(captured['frame_labels'][0], 'Before')
-    self.assertIn('After', captured['frame_labels'][-1])
-
-    # Round-trip save/load and Plotly figures for both 'prev' and 'first' modes.
     with tempfile.TemporaryDirectory() as td:
       npz_path = Path(td) / 'frames.npz'
       fu.save_avalanche_stress_frames(npz_path, captured)
@@ -2143,18 +2192,23 @@ class TestAvalancheProgression(unittest.TestCase):
       html_prev = Path(td) / 'prev.html'
       html_first = Path(td) / 'first.html'
       fig_prev = fu.plot_avalanche_stress_diff_plotly(
-          loaded, mode='prev', show=False, save_html=html_prev, include_plotlyjs='cdn'
+          loaded, mode='prev', show=False, save_html=html_prev,
+          include_plotlyjs='cdn',
       )
       fig_first = fu.plot_avalanche_stress_diff_plotly(
-          loaded, mode='first', show=False, save_html=html_first, include_plotlyjs='cdn'
+          loaded, mode='first', show=False, save_html=html_first,
+          include_plotlyjs='cdn',
       )
       self.assertEqual(len(fig_prev.frames), sf.shape[0])
       self.assertEqual(len(fig_first.frames), sf.shape[0])
       self.assertEqual(len(fig_prev.layout.sliders[0].steps), sf.shape[0])
       self.assertEqual(len(fig_first.layout.sliders[0].steps), sf.shape[0])
-      # Frame 0 is all zeros in both modes; frame k matches exact diff formulas.
-      np.testing.assert_allclose(np.asarray(fig_prev.frames[0].data[0].z), 0.0, atol=1e-4)
-      np.testing.assert_allclose(np.asarray(fig_first.frames[0].data[0].z), 0.0, atol=1e-4)
+      np.testing.assert_allclose(
+          np.asarray(fig_prev.frames[0].data[0].z), 0.0, atol=1e-4,
+      )
+      np.testing.assert_allclose(
+          np.asarray(fig_first.frames[0].data[0].z), 0.0, atol=1e-4,
+      )
       k_mid = min(2, sf.shape[0] - 1)
       np.testing.assert_allclose(
           np.asarray(fig_prev.frames[k_mid].data[0].z),
@@ -2170,7 +2224,9 @@ class TestAvalancheProgression(unittest.TestCase):
       self.assertTrue(html_first.is_file() and html_first.stat().st_size > 1000)
 
     with self.assertRaises(ValueError):
-      fu.plot_avalanche_stress_diff_plotly(captured, mode='invalid', show=False)
+      fu.plot_avalanche_stress_diff_plotly(
+          captured, mode='invalid', show=False,
+      )
 
   def test_plot_shock_snapshot_gap_pdf(self):
     import matplotlib.pyplot as plt
