@@ -116,7 +116,12 @@ def check_steady_state_balance(frame, params, i_start: int) -> dict:
 
 
 def check_run_length(frame, params, plateau: dict) -> dict:
-  """T_run and plateau t_start measured from simulation t=0."""
+  """T_run and plateau t_start measured from simulation t=0.
+
+  FAIL when no plateau is found, or the plateau starts after ~0.7·T_run
+  (too little steady state left). WARN when the run stopped on event_cap /
+  wall_cap before a declared ``t_target_tload``, or when T_run is short.
+  """
   kv = _kv(params)
   t_load = 1.0 / kv if kv > 0 else float('inf')
   t = frame['t'].to_numpy(dtype=float)
@@ -124,26 +129,67 @@ def check_run_length(frame, params, plateau: dict) -> dict:
   t_first_event = float(t[0]) if t.size else float('nan')
   t_start = float(plateau.get('t_start', np.nan))
   success = bool(plateau.get('success', False))
-  warn = (t_run < 2 * t_load) or (
-      np.isfinite(t_start) and t_start < 1 * t_load
+  t_run_over = t_run / t_load if t_load < np.inf else None
+  t_start_over = (
+      t_start / t_load if (t_load < np.inf and np.isfinite(t_start)) else None
   )
-  ok = success
+  i_start = int(plateau.get('i_start', 0) or 0)
+  plateau_frac = (t_start / t_run) if (t_run > 0 and np.isfinite(t_start)) else None
+
+  stop_reason = params.get('stop_reason')
+  t_target = params.get('t_target_tload')
+  stopped_early_cap = False
+  if t_target is not None and t_run_over is not None:
+    if stop_reason in ('event_cap', 'wall_cap') and t_run_over < 0.95 * float(
+        t_target
+    ):
+      stopped_early_cap = True
+
+  messages = []
+  fail = False
+  warn = False
+  if not success:
+    fail = True
+    messages.append('no mean-stress plateau found')
+  elif plateau_frac is not None and plateau_frac > 0.7:
+    fail = True
+    messages.append(
+        f'plateau starts at {plateau_frac:.2f}·T_run (>0.7; too little SS left)'
+    )
+
+  if stopped_early_cap:
+    warn = True
+    messages.append(
+        f"stopped on {stop_reason} before t_target_tload={t_target} "
+        f"(T_run/t_load={t_run_over:.3g})"
+    )
+  if t_load < np.inf and (t_run < 2 * t_load or (
+      np.isfinite(t_start) and t_start < 1 * t_load
+  )):
+    warn = True
+    messages.append('short run relative to t_load')
+
+  ok = not fail
   return {
       'status': _status(ok, warn and ok),
       'T_run': t_run,
       't_start': t_start,
       't_first_event': t_first_event,
       't_load': t_load,
-      'T_run_over_t_load': t_run / t_load if t_load < np.inf else None,
-      't_start_over_t_load': (
-          t_start / t_load if (t_load < np.inf and np.isfinite(t_start)) else None
-      ),
+      'T_run_over_t_load': t_run_over,
+      't_start_over_t_load': t_start_over,
       't_first_event_over_t_load': (
           t_first_event / t_load
           if (t_load < np.inf and np.isfinite(t_first_event))
           else None
       ),
       'plateau_found': success,
+      'plateau_i_start': i_start,
+      'plateau_frac_of_T_run': plateau_frac,
+      'stop_reason': stop_reason,
+      't_target_tload': t_target,
+      'stopped_early_on_cap': stopped_early_cap,
+      'message': '; '.join(messages) if messages else None,
   }
 
 

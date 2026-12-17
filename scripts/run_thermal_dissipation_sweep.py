@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -51,11 +52,25 @@ import run_thermal_ofc as thermal_run
 DEFAULT_ALPHAS = (0.24875, 0.245, 0.23, 0.2125)
 DEFAULT_THETAS = (0.0, 2.76e-5, 1.38e-4, 6.9e-4, 3.0e-3)
 DEFAULT_N = 512
-DEFAULT_N_EVENTS = 200_000
+DEFAULT_N_EVENTS = 2_000_000  # hard cap; time target usually stops first
+DEFAULT_T_TARGET_TLOAD = 3.0
 DEFAULT_TRANSIENT = 0
 DEFAULT_SEED = 0
 DEFAULT_CHECKPOINT_EVERY = 10_000
+DEFAULT_INIT_STRESS = "random"
 SWEEP_ROOT = ROOT / "results" / "thermal_dissipation_sweep"
+
+# Rough CUDA event-rate model for planning (ev/s), calibrated near L=512.
+# Rate scales ~ L^-2 relative to the L=512 reference (site-limited driving).
+_REF_L = 512
+_REF_EV_PER_S = {
+    # d → expected thermal event rate on L=512 CUDA (order-of-magnitude).
+    4e-5: 15.0,
+    5e-3: 80.0,
+    2e-2: 200.0,
+    8e-2: 400.0,
+    1.5e-1: 500.0,
+}
 
 
 def _parse_float_list(raw):
@@ -117,6 +132,80 @@ def _write_json_atomic(path, payload):
   tmp.replace(path)
 
 
+def estimate_event_rate(d, n, *, measured_rates=None):
+  """Expected events/s on CUDA for planning (order-of-magnitude).
+
+  Prefer a measured rate from ``measured_rates[(d, n)]`` when present; otherwise
+  interpolate in log-d against the L=512 reference table and scale as (512/n)^2.
+  """
+  key = (thermal_run._num(d), int(n))
+  if measured_rates and key in measured_rates:
+    return float(measured_rates[key])
+  d = float(d)
+  n = int(n)
+  xs = sorted(_REF_EV_PER_S.keys())
+  if d <= xs[0]:
+    rate_ref = _REF_EV_PER_S[xs[0]] * (d / xs[0])  # lower d → slower
+  elif d >= xs[-1]:
+    rate_ref = _REF_EV_PER_S[xs[-1]]
+  else:
+    rate_ref = None
+    for lo, hi in zip(xs, xs[1:]):
+      if lo <= d <= hi:
+        # Log-linear in d between tabulated anchors.
+        t = (math.log(d) - math.log(lo)) / (math.log(hi) - math.log(lo))
+        rate_ref = _REF_EV_PER_S[lo] ** (1 - t) * _REF_EV_PER_S[hi] ** t
+        break
+    if rate_ref is None:
+      rate_ref = _REF_EV_PER_S[xs[len(xs) // 2]]
+  scale = (_REF_L / max(n, 1)) ** 2
+  return max(float(rate_ref) * scale, 1e-6)
+
+
+def estimate_events_for_tload(d, n, t_target_tload, v_plate=1.0):
+  """Heuristic event count to cover ``t_target_tload`` loading times.
+
+  Near steady state the event rate λ scales roughly with L²·K·v / ⟨M0⟩. At small
+  d the early transient is much slower per t_load; we inflate the estimate by
+  a d-dependent factor so low-d jobs are flagged as cap-limited.
+  """
+  _, loading = thermal_run.weiss_loading(d, v_plate)
+  t_load = 1.0 / loading if loading > 0 else float("inf")
+  # Mean event size ~ O(1–10) stress units early; use a conservative ⟨M0⟩≈1
+  # so λ ≈ L²·loading (upper bound on events per unit time in stress units).
+  # Empirically low-d needs many more events per t_load during the first ramp.
+  L2 = float(n) ** 2
+  base_lambda = L2 * loading  # events per unit sim-time if ⟨M0⟩~1
+  # Transient inflation: at d=4e-5 the first ~t_load is very event-sparse.
+  inflate = 1.0 + 0.02 / max(float(d), 1e-8)
+  inflate = min(inflate, 500.0)
+  return float(t_target_tload) * t_load * base_lambda * inflate
+
+
+def annotate_job_cost(job, args, measured_rates=None):
+  """Attach expected events / wall time and whether the event cap binds first."""
+  d = float(job["d"])
+  n = int(args.n)
+  t_target = float(args.t_target_tload)
+  n_cap = int(args.n_events)
+  t_load = 1.0 / job["loading_rate"] if job["loading_rate"] > 0 else float("inf")
+  est_events = estimate_events_for_tload(d, n, t_target, args.v_plate)
+  rate = estimate_event_rate(d, n, measured_rates=measured_rates)
+  wall_if_time = est_events / rate
+  wall_if_cap = n_cap / rate
+  cap_binds = est_events > n_cap
+  job["t_load"] = float(t_load)
+  job["t_target_tload"] = t_target
+  job["n_events_cap"] = n_cap
+  job["est_events_for_target"] = float(est_events)
+  job["est_ev_per_s"] = float(rate)
+  job["est_wall_s_for_target"] = float(wall_if_time)
+  job["est_wall_s_at_cap"] = float(wall_if_cap)
+  job["cap_binds_first"] = bool(cap_binds)
+  job["limiting"] = "event_cap" if cap_binds else "time_target"
+  return job
+
+
 def build_jobs(args):
   """Construct the ordered list of (alpha, d, theta) job descriptors."""
   if args.ds is not None:
@@ -167,11 +256,18 @@ def build_jobs(args):
           f_s=args.f_s,
           v_plate=args.v_plate,
           d=d_val,
+          init_stress=args.init_stress,
+          t_target_tload=args.t_target_tload,
+          wall_cap_s=args.wall_cap_s,
       )
       cdir = thermal_run.cache_dir(params)
       digest = cdir.name
       is_athermal = thermal_run._num(theta) == 0.0
-      cached = (not args.force) and thermal_run.cache_exists(params)
+      cached = (
+          (not args.force)
+          and thermal_run.cache_exists(params)
+          and thermal_run.cache_targets_met(params, cdir)
+      )
       t_e = params["omega0"] * params["theta"] / loading
       job_id = f"a{_fmt_tag(alpha)}_d{_fmt_tag(d_val)}_th{_fmt_tag(theta)}"
       cmd = [
@@ -205,7 +301,7 @@ def build_jobs(args):
       else:
         depends_on = ath_job_id
 
-      jobs.append({
+      job = {
           "job_id": job_id,
           "alpha": float(alpha),
           "d": float(d_val),
@@ -218,6 +314,7 @@ def build_jobs(args):
           "cache_dir": str(cdir),
           "athermal_cache_dir": str(thermal_run.athermal_cache_dir(params)),
           "params": params,
+          "model_version": params.get("model_version"),
           "depends_on": depends_on,
           "cmd": cmd,
           "status": "cached" if cached else "pending",
@@ -225,13 +322,16 @@ def build_jobs(args):
           "wall_s": 0.0,
           "returncode": 0 if cached else None,
           "log_path": None,
-      })
+      }
+      annotate_job_cost(job, args)
+      jobs.append(job)
   return jobs
 
 
 def _print_plan(jobs, gpus, workers_per_gpu, out_dir):
   n_cached = sum(1 for j in jobs if j["status"] == "cached")
   n_todo = len(jobs) - n_cached
+  n_cap = sum(1 for j in jobs if j.get("cap_binds_first"))
   print(
       f"Thermal OFC dissipation x temperature sweep: {len(jobs)} catalogs "
       f"({n_todo} to run, {n_cached} already cached)"
@@ -240,19 +340,32 @@ def _print_plan(jobs, gpus, workers_per_gpu, out_dir):
       f"GPUs: {gpus}  workers/GPU: {workers_per_gpu} "
       f"(max concurrent: {len(gpus) * workers_per_gpu})  out_dir: {out_dir}"
   )
+  if jobs:
+    print(
+        f"run length: t_target_tload={jobs[0].get('t_target_tload')}  "
+        f"n_events_cap={jobs[0].get('n_events_cap')}  "
+        f"model_version={jobs[0].get('model_version')}  "
+        f"jobs with event_cap binding first: {n_cap}/{len(jobs)}"
+    )
   header = (
-      f"{'#':>2}  {'alpha':>8}  {'d':>8}  {'k':>7}  {'theta':>10}  "
-      f"{'Te':>9}  {'digest':>16}  {'status':>8}  {'dep'}"
+      f"{'#':>2}  {'alpha':>8}  {'d':>8}  {'theta':>10}  "
+      f"{'est_ev':>10}  {'ev/s':>7}  {'wall_h':>7}  {'limit':>10}  "
+      f"{'digest':>16}  {'status':>8}"
   )
   print(header)
   print("-" * len(header))
   for idx, j in enumerate(jobs, 1):
     th_str = "0 (ath)" if j["is_athermal"] else f"{j['theta']:.3g}"
-    te_str = "0" if j["is_athermal"] else f"{j['Te']:.2e}"
-    dep_str = j["depends_on"] or "-"
+    wall_h = j.get("est_wall_s_for_target", 0.0) / 3600.0
+    if j.get("cap_binds_first"):
+      wall_h = j.get("est_wall_s_at_cap", 0.0) / 3600.0
+    flag = " <-- CAP" if j.get("cap_binds_first") else ""
     print(
-        f"{idx:>2}  {j['alpha']:>8.5f}  {j['d']:>8.5g}  {j['k']:>7.4g}  "
-        f"{th_str:>10}  {te_str:>9}  {j['digest']:>16}  {j['status']:>8}  {dep_str}"
+        f"{idx:>2}  {j['alpha']:>8.5f}  {j['d']:>8.5g}  {th_str:>10}  "
+        f"{j.get('est_events_for_target', 0):>10.3g}  "
+        f"{j.get('est_ev_per_s', 0):>7.1f}  {wall_h:>7.2f}  "
+        f"{j.get('limiting', '?'):>10}  {j['digest']:>16}  "
+        f"{j['status']:>8}{flag}"
     )
 
 
@@ -262,6 +375,10 @@ def _save_manifest(out_dir, args, gpus, workers_per_gpu, jobs, started_at):
       "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
       "n": int(args.n),
       "n_events": int(args.n_events),
+      "t_target_tload": float(args.t_target_tload),
+      "wall_cap_s": args.wall_cap_s,
+      "init_stress": str(args.init_stress),
+      "model_version": thermal_run.THERMAL_MODEL_VERSION,
       "transient": int(args.transient),
       "seed": int(args.seed),
       "device": args.device,
@@ -304,7 +421,11 @@ def run_sweep(args):
   if args.out_dir is not None:
     out_dir = Path(args.out_dir)
   else:
-    out_dir = SWEEP_ROOT / f"n{args.n}_ev{args.n_events}_seed{args.seed}"
+    tt = format(float(args.t_target_tload), ".3g").replace(".", "p")
+    out_dir = (
+        SWEEP_ROOT
+        / f"n{args.n}_t{tt}tload_evcap{args.n_events}_seed{args.seed}"
+    )
   log_dir = out_dir / "logs"
 
   _print_plan(jobs, gpus, workers_per_gpu, out_dir)
@@ -482,7 +603,33 @@ def build_parser():
       help="Do not automatically include theta=0 (athermal) for every alpha.",
   )
   parser.add_argument("--n", type=int, default=DEFAULT_N)
-  parser.add_argument("--n-events", type=int, default=DEFAULT_N_EVENTS)
+  parser.add_argument(
+      "--n-events",
+      type=int,
+      default=DEFAULT_N_EVENTS,
+      help=f"Hard event-count cap per catalog (default: {DEFAULT_N_EVENTS}).",
+  )
+  parser.add_argument(
+      "--t-target-tload",
+      type=float,
+      default=DEFAULT_T_TARGET_TLOAD,
+      help=(
+          "Per-job simulation-time target in units of t_load=1/(K v) "
+          f"(default: {DEFAULT_T_TARGET_TLOAD})."
+      ),
+  )
+  parser.add_argument(
+      "--wall-cap-s",
+      type=float,
+      default=None,
+      help="Optional per-phase wall-time cap in seconds (passed to the runner).",
+  )
+  parser.add_argument(
+      "--init-stress",
+      choices=thermal_run.INIT_STRESS_MODES,
+      default=DEFAULT_INIT_STRESS,
+      help="Initial stress mode for all jobs (default: random).",
+  )
   parser.add_argument("--transient", type=int, default=DEFAULT_TRANSIENT)
   parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
   parser.add_argument("--omega0", type=float, default=thermal_run.DEFAULTS["omega0"])
